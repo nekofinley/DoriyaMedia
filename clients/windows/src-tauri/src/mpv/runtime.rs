@@ -1,0 +1,1527 @@
+//! Bounded process lifecycle for an isolated mpv sidecar.
+//!
+//! The runtime accepts only a pinned, absolute executable and a validated
+//! `--wid` target. It owns the pipe/process/Job Object lifetime and delegates
+//! every JSON message to the production `player::ipc` boundary. It deliberately
+//! does not own tickets, media refresh, progress, playback state, or HWND
+//! creation.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+use crate::player::ipc::{
+    EndFileReason, GuardedConnection, IpcConnection, IpcError, IpcReply, JsonPipe, MpvEvent,
+};
+use crate::player::media::{MediaPolicy, ValidatedMedia};
+use crate::player::media_commands_allowed;
+
+use super::windows_security::{
+    current_user_session_id, current_user_sid, verify_process_identity, JobObject, NamedPipeServer,
+    PipeError, SidecarChild,
+};
+
+pub const MPV_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MPV_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MPV_MEDIA_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MPV_GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const MPV_FORCED_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+const PIPE_NAME_PREFIX: &str = r"\\.\pipe\doriya-w2-mpv-";
+const MEDIA_OPEN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_SEEK_SECONDS: f64 = 86_400.0;
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SESSIONNAME",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MpvError {
+    InvalidExecutablePath,
+    InvalidIdentity,
+    ExecutableMissing,
+    IdentityMismatch,
+    StartFailed,
+    StartTimeout,
+    IpcTimeout,
+    IpcIo,
+    IpcProtocol,
+    IpcRejected,
+    MediaOpenTimeout,
+    MediaLoadFailed,
+    MediaAudioLoadFailed,
+    Exited,
+    InvalidCommand,
+    Internal,
+}
+
+impl MpvError {
+    #[cfg(test)]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidExecutablePath => "mpv_executable_path_invalid",
+            Self::InvalidIdentity => "mpv_identity_invalid",
+            Self::ExecutableMissing => "mpv_executable_missing",
+            Self::IdentityMismatch => "mpv_identity_mismatch",
+            Self::StartFailed => "mpv_start_failed",
+            Self::StartTimeout => "mpv_start_timeout",
+            Self::IpcTimeout => "mpv_ipc_timeout",
+            Self::IpcIo => "mpv_ipc_io",
+            Self::IpcProtocol => "mpv_ipc_protocol",
+            Self::IpcRejected => "mpv_ipc_rejected",
+            Self::MediaOpenTimeout => "mpv_media_open_timeout",
+            Self::MediaLoadFailed => "mpv_media_load_failed",
+            Self::MediaAudioLoadFailed => "mpv_audio_load_failed",
+            Self::Exited => "mpv_exited",
+            Self::InvalidCommand => "invalid_command",
+            Self::Internal => "internal_error",
+        }
+    }
+}
+
+impl From<IpcError> for MpvError {
+    fn from(error: IpcError) -> Self {
+        match error {
+            IpcError::Timeout => Self::IpcTimeout,
+            IpcError::Protocol => Self::IpcProtocol,
+            IpcError::Rejected => Self::IpcRejected,
+            IpcError::Io | IpcError::Closed => Self::IpcIo,
+        }
+    }
+}
+
+impl From<PipeError> for MpvError {
+    fn from(error: PipeError) -> Self {
+        match error {
+            PipeError::Create => Self::StartFailed,
+            PipeError::Security | PipeError::Identity => Self::StartFailed,
+            PipeError::Connect => Self::StartFailed,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MpvLaunchConfig {
+    executable: PathBuf,
+    expected_sha256: [u8; 32],
+    video_target: isize,
+}
+
+impl MpvLaunchConfig {
+    pub fn new(
+        executable: impl Into<PathBuf>,
+        expected_sha256: &str,
+        video_target: isize,
+    ) -> Result<Self, MpvError> {
+        let executable = executable.into();
+        if executable.as_os_str().is_empty() || !executable.is_absolute() {
+            return Err(MpvError::InvalidExecutablePath);
+        }
+        let expected_sha256 = parse_sha256(expected_sha256).ok_or(MpvError::InvalidIdentity)?;
+        if video_target == 0 {
+            return Err(MpvError::InvalidCommand);
+        }
+        Ok(Self {
+            executable,
+            expected_sha256,
+            video_target,
+        })
+    }
+}
+
+pub struct RuntimeReply {
+    data: Option<Value>,
+    events: Vec<MpvEvent>,
+}
+
+#[derive(Debug)]
+pub struct MediaOpened {
+    events: Vec<MpvEvent>,
+}
+
+impl MediaOpened {
+    pub fn events(&self) -> &[MpvEvent] {
+        &self.events
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrackSummary {
+    kind: TrackKind,
+    selected: bool,
+    external: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TrackSelection {
+    tracks: Vec<TrackSummary>,
+}
+
+impl TrackSelection {
+    fn from_value(value: Option<&Value>) -> Result<Self, MpvError> {
+        let values = value
+            .and_then(Value::as_array)
+            .ok_or(MpvError::MediaLoadFailed)?;
+        if values.is_empty() || values.len() > 256 {
+            return Err(MpvError::MediaLoadFailed);
+        }
+        let mut tracks = Vec::with_capacity(values.len());
+        for track in values {
+            let kind = match track.get("type").and_then(Value::as_str) {
+                Some("video") => TrackKind::Video,
+                Some("audio") => TrackKind::Audio,
+                Some("sub") => TrackKind::Subtitle,
+                _ => continue,
+            };
+            tracks.push(TrackSummary {
+                kind,
+                selected: track
+                    .get("selected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                external: track
+                    .get("external")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        Ok(Self { tracks })
+    }
+
+    fn has_selected(&self, kind: TrackKind, external: Option<bool>) -> bool {
+        self.tracks.iter().any(|track| {
+            track.kind == kind
+                && track.selected
+                && external.is_none_or(|expected| track.external == expected)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CleanupReport {
+    pub graceful_exit: bool,
+    pub forced_termination: bool,
+    /// False when no child handle existed or a kill/wait could not prove exit.
+    /// Cleanup is still attempted; callers must not report "stopped" when this
+    /// is false and a child may still be alive.
+    pub exit_confirmed: bool,
+}
+
+pub(super) trait SupervisedChild: Send {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn kill(&mut self) -> std::io::Result<()>;
+}
+
+pub struct MpvRuntime {
+    child: Option<Box<dyn SupervisedChild>>,
+    ipc: Option<IpcWorker>,
+    job: Option<JobObject>,
+    next_request_id: u64,
+    timeouts: RuntimeTimeouts,
+    failed: bool,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct RuntimeTimeouts {
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) startup: Duration,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) request: Duration,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) media_open: Duration,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) graceful_exit: Duration,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) forced_exit: Duration,
+}
+
+impl Default for RuntimeTimeouts {
+    fn default() -> Self {
+        Self {
+            startup: MPV_STARTUP_TIMEOUT,
+            request: MPV_IPC_TIMEOUT,
+            media_open: MPV_MEDIA_OPEN_TIMEOUT,
+            graceful_exit: MPV_GRACEFUL_EXIT_TIMEOUT,
+            forced_exit: MPV_FORCED_EXIT_TIMEOUT,
+        }
+    }
+}
+
+impl MpvRuntime {
+    pub fn spawn_with_policy(
+        config: MpvLaunchConfig,
+        media_policy: MediaPolicy,
+    ) -> Result<Self, MpvError> {
+        Self::spawn_with_timeouts(config, RuntimeTimeouts::default(), media_policy)
+    }
+
+    fn spawn_with_timeouts(
+        config: MpvLaunchConfig,
+        timeouts: RuntimeTimeouts,
+        media_policy: MediaPolicy,
+    ) -> Result<Self, MpvError> {
+        let startup_deadline = Instant::now()
+            .checked_add(timeouts.startup)
+            .ok_or(MpvError::Internal)?;
+        let executable =
+            verify_mpv_executable(&config.executable, config.expected_sha256, startup_deadline)?;
+        if Instant::now() >= startup_deadline {
+            return Err(MpvError::StartTimeout);
+        }
+
+        let pipe_path = next_pipe_path()?;
+        let user_sid = current_user_sid().map_err(MpvError::from)?;
+        let user_session_id = current_user_session_id().map_err(MpvError::from)?;
+        let pipe_server = NamedPipeServer::create(&pipe_path, &user_sid).map_err(MpvError::from)?;
+        let client = pipe_server
+            .connect_client_until(startup_deadline)
+            .map_err(MpvError::from)?;
+        let arguments = fixed_mpv_arguments(config.video_target);
+        let environment = sidecar_environment();
+        let job = JobObject::new_kill_on_close().map_err(MpvError::from)?;
+        let mut child = SidecarChild::spawn_restricted(
+            executable.path.as_os_str(),
+            &arguments,
+            &environment,
+            client,
+            &job,
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MpvError::ExecutableMissing
+            } else {
+                MpvError::StartFailed
+            }
+        })?;
+        // The no-write/no-delete share handle stays open through CreateProcessW,
+        // so the hashed image cannot be replaced before the child starts.
+        drop(executable);
+
+        if job.ensure_assigned(&child).is_err()
+            || verify_process_identity(&child, &user_sid, user_session_id).is_err()
+            || matches!(child.try_wait(), Ok(Some(_)))
+        {
+            terminate_child(&mut child, timeouts.forced_exit);
+            return Err(MpvError::StartFailed);
+        }
+
+        let transport = pipe_server.into_transport();
+        let pipe = JsonPipe::from_parts_with_policy(
+            Box::new(transport.clone()),
+            Box::new(transport),
+            media_policy,
+        );
+        let guarded = GuardedConnection::with_policy(pipe, media_policy);
+        let ipc = IpcWorker::new(Box::new(guarded), timeouts.request);
+        let mut runtime = Self {
+            child: Some(Box::new(child)),
+            ipc: Some(ipc),
+            job: Some(job),
+            next_request_id: 1,
+            timeouts,
+            failed: false,
+        };
+
+        // This first acknowledgement shares the startup deadline with pipe
+        // connection and process creation.
+        if let Err(error) = runtime.command_until(
+            &[json!("get_property"), json!("mpv-version")],
+            startup_deadline,
+        ) {
+            runtime.abort();
+            return Err(match error {
+                MpvError::IpcTimeout => MpvError::StartTimeout,
+                other => other,
+            });
+        }
+
+        Ok(runtime)
+    }
+
+    pub fn command(&mut self, command: &[Value]) -> Result<RuntimeReply, MpvError> {
+        self.command_until(
+            command,
+            Instant::now()
+                .checked_add(self.timeouts.request)
+                .ok_or(MpvError::Internal)?,
+        )
+    }
+
+    pub fn ping(&mut self) -> Result<(), MpvError> {
+        self.command(&[json!("get_property"), json!("pause")])
+            .map(|_| ())
+    }
+
+    pub fn request_property(&mut self, property: &str) -> Result<Option<Value>, MpvError> {
+        if !crate::player::ipc::ALLOWED_READ_PROPERTIES.contains(&property) {
+            return Err(MpvError::InvalidCommand);
+        }
+        let reply = self.command(&[json!("get_property"), json!(property)])?;
+        Ok(reply.data)
+    }
+
+    pub fn open_media(
+        &mut self,
+        media: &ValidatedMedia,
+        policy: MediaPolicy,
+    ) -> Result<MediaOpened, MpvError> {
+        let deadline = Instant::now()
+            .checked_add(self.timeouts.media_open)
+            .ok_or(MpvError::Internal)?;
+        self.open_media_until(media, policy, deadline)
+    }
+
+    pub fn confirm_loaded_tracks(
+        &mut self,
+        audio_requested: bool,
+        muxed_audio_expected: bool,
+    ) -> Result<(), MpvError> {
+        self.confirm_loaded_tracks_until(
+            audio_requested,
+            muxed_audio_expected,
+            Instant::now()
+                .checked_add(self.timeouts.request)
+                .ok_or(MpvError::Internal)?,
+        )
+    }
+
+    pub fn stop(&mut self) -> CleanupReport {
+        self.shutdown()
+    }
+
+    pub fn seek_to(&mut self, position_seconds: f64) -> Result<(), MpvError> {
+        if !position_seconds.is_finite() || !(0.0..=MAX_SEEK_SECONDS).contains(&position_seconds) {
+            return Err(MpvError::InvalidCommand);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.timeouts.request)
+            .ok_or(MpvError::Internal)?;
+        let command =
+            crate::player::seek_command(position_seconds).ok_or(MpvError::InvalidCommand)?;
+        self.command_until(command_array(&command), deadline)?;
+        self.wait_until_seek_complete(deadline)
+    }
+
+    fn wait_until_seek_complete(&mut self, deadline: Instant) -> Result<(), MpvError> {
+        loop {
+            let seeking = self.request_property("seeking")?;
+            if seeking.as_ref().and_then(Value::as_bool) == Some(false) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(MpvError::MediaOpenTimeout);
+            }
+            thread::sleep(
+                MEDIA_OPEN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    fn command_until(
+        &mut self,
+        command: &[Value],
+        deadline: Instant,
+    ) -> Result<RuntimeReply, MpvError> {
+        if self.failed || self.child.is_none() || self.ipc.is_none() {
+            return Err(MpvError::Exited);
+        }
+        self.try_reap()?;
+        let request_id = self.next_request_id;
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .ok_or(MpvError::Internal)?;
+        let reply = self
+            .ipc
+            .as_ref()
+            .ok_or(MpvError::Exited)?
+            .request_until(request_id, command, deadline);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(IpcError::Timeout) => {
+                // Once an IPC request times out the worker may still be
+                // blocked inside pipe I/O. Reusing it would queue every later
+                // command behind an unbounded request, so fail closed and
+                // terminate the child instead.
+                self.failed = true;
+                self.abort();
+                return Err(MpvError::IpcTimeout);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(RuntimeReply {
+            data: reply.data,
+            events: reply.events,
+        })
+    }
+
+    fn open_media_until(
+        &mut self,
+        media: &ValidatedMedia,
+        policy: MediaPolicy,
+        deadline: Instant,
+    ) -> Result<MediaOpened, MpvError> {
+        media_commands_allowed(media, policy).map_err(MpvError::from)?;
+        let (headers_command, pause_command, load_command, audio_command) =
+            crate::player::load_commands(media);
+        let header_reply = self.command_until(command_array(&headers_command), deadline)?;
+        // Events from the header update belong to the previous media
+        // generation (or are spurious), so they must not satisfy this open.
+        drop(header_reply);
+        self.command_until(command_array(&pause_command), deadline)?;
+        let load_reply = self.command_until(command_array(&load_command), deadline)?;
+        let mut events = Vec::new();
+        events.extend(load_reply.events);
+        if let Some(error) = media_event_error(&events, media.audio().is_some()) {
+            return Err(error);
+        }
+        if let Some(audio_command) = audio_command {
+            let reply = self.command_until(command_array(&audio_command), deadline)?;
+            events.extend(reply.events);
+            if let Some(error) = media_event_error(&events, media.audio().is_some()) {
+                return Err(error);
+            }
+        }
+
+        loop {
+            if media_file_has_loaded(&events) {
+                return Ok(MediaOpened { events });
+            }
+            if let Some(error) = media_event_error(&events, media.audio().is_some()) {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(MpvError::MediaOpenTimeout);
+            }
+
+            let reply = self.command_until(&[json!("get_property"), json!("pause")], deadline)?;
+            let observed_events = reply.events.len();
+            events.extend(reply.events);
+            if observed_events == 0 {
+                thread::sleep(
+                    MEDIA_OPEN_POLL_INTERVAL
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+    }
+
+    fn confirm_loaded_tracks_until(
+        &mut self,
+        audio_requested: bool,
+        muxed_audio_expected: bool,
+        deadline: Instant,
+    ) -> Result<(), MpvError> {
+        loop {
+            let value = self.request_property("track-list")?;
+            let tracks = TrackSelection::from_value(value.as_ref())?;
+            let video_ready = tracks.has_selected(TrackKind::Video, None);
+            let external_audio_ready = if audio_requested {
+                tracks.has_selected(TrackKind::Audio, Some(true))
+            } else {
+                true
+            };
+            let muxed_audio_ready = if muxed_audio_expected {
+                tracks.has_selected(TrackKind::Audio, Some(false))
+            } else {
+                true
+            };
+            if video_ready && external_audio_ready && muxed_audio_ready {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(MpvError::MediaLoadFailed);
+            }
+            thread::sleep(
+                MEDIA_OPEN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    fn try_reap(&mut self) -> Result<(), MpvError> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(MpvError::Exited);
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.child = None;
+                self.ipc = None;
+                self.job = None;
+                Err(MpvError::Exited)
+            }
+            Ok(None) => Ok(()),
+            Err(_) => Err(MpvError::Internal),
+        }
+    }
+
+    pub fn shutdown(&mut self) -> CleanupReport {
+        let _ = self
+            .ipc
+            .as_ref()
+            .and_then(|ipc| ipc.notify(&[json!("quit")]).ok());
+        let mut report = CleanupReport::default();
+
+        if let Some(child) = self.child.as_mut() {
+            if wait_for_exit(child.as_mut(), self.timeouts.graceful_exit) {
+                report.graceful_exit = true;
+                report.exit_confirmed = true;
+            } else {
+                report.forced_termination = true;
+                let _ = child.kill();
+                report.exit_confirmed = wait_for_exit(child.as_mut(), self.timeouts.forced_exit);
+            }
+        }
+
+        self.child = None;
+        self.ipc = None;
+        self.job = None;
+        report
+    }
+
+    fn abort(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            terminate_child(child.as_mut(), self.timeouts.forced_exit);
+        }
+        self.child = None;
+        self.ipc = None;
+        self.job = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_parts(
+        child: Box<dyn SupervisedChild>,
+        ipc: Box<dyn IpcConnection>,
+        timeouts: RuntimeTimeouts,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            ipc: Some(IpcWorker::new(ipc, timeouts.request)),
+            job: None,
+            next_request_id: 1,
+            timeouts,
+            failed: false,
+        }
+    }
+}
+
+impl Drop for MpvRuntime {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+#[derive(Debug)]
+struct VerifiedMpvExecutable {
+    path: PathBuf,
+    _verification_handle: File,
+}
+
+fn verify_mpv_executable(
+    configured_path: &Path,
+    expected: [u8; 32],
+    deadline: Instant,
+) -> Result<VerifiedMpvExecutable, MpvError> {
+    if !configured_path.is_absolute() {
+        return Err(MpvError::InvalidExecutablePath);
+    }
+    let path = fs::canonicalize(configured_path).map_err(|_| MpvError::ExecutableMissing)?;
+    if !path.is_file() {
+        return Err(MpvError::ExecutableMissing);
+    }
+    let mut verification_handle = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .map_err(|_| MpvError::ExecutableMissing)?;
+    if sha256_file_until(&mut verification_handle, deadline)? != expected {
+        return Err(MpvError::IdentityMismatch);
+    }
+    Ok(VerifiedMpvExecutable {
+        path,
+        _verification_handle: verification_handle,
+    })
+}
+
+fn sha256_file_until(file: &mut File, deadline: Instant) -> Result<[u8; 32], MpvError> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(MpvError::StartTimeout);
+        }
+        let read = file.read(&mut buffer).map_err(|_| MpvError::StartFailed)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest.finalize().into())
+}
+
+fn parse_sha256(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&value[start..start + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn fixed_mpv_arguments(video_target: isize) -> Vec<OsString> {
+    vec![
+        OsString::from("--no-config"),
+        OsString::from("--no-load-scripts"),
+        OsString::from("--no-autoload-files"),
+        OsString::from("--idle=yes"),
+        OsString::from("--force-window=yes"),
+        OsString::from("--keep-open=yes"),
+        OsString::from("--no-terminal"),
+        OsString::from("--really-quiet"),
+        OsString::from("--osc=no"),
+        OsString::from("--sub-auto=no"),
+        OsString::from("--audio-file-auto=no"),
+        OsString::from("--cover-art-auto=no"),
+        OsString::from("--load-unsafe-playlists=no"),
+        OsString::from("--tls-verify=yes"),
+        OsString::from("--ytdl=no"),
+        OsString::from("--network-timeout=15"),
+        OsString::from("--stream-lavf-o-append=protocol_whitelist=https,tcp,tls,crypto,httpproxy"),
+        OsString::from("--demuxer-lavf-o-append=protocol_whitelist=https,tcp,tls,crypto,httpproxy"),
+        OsString::from("--stream-lavf-o-append=max_redirects=3"),
+        OsString::from("--demuxer-lavf-o-append=max_redirects=3"),
+        OsString::from("--input-ipc-client=fd://0"),
+        OsString::from("--title=Doriya Media player"),
+        OsString::from(format!("--wid={video_target}")),
+    ]
+}
+
+fn next_pipe_path() -> Result<PathBuf, MpvError> {
+    let mut random = [0u8; 16];
+    getrandom::getrandom(&mut random).map_err(|_| MpvError::Internal)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::with_capacity(PIPE_NAME_PREFIX.len() + random.len() * 2);
+    name.push_str(PIPE_NAME_PREFIX);
+    for byte in random {
+        name.push(HEX[(byte >> 4) as usize] as char);
+        name.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(PathBuf::from(name))
+}
+
+fn sidecar_environment() -> Vec<(OsString, OsString)> {
+    sidecar_environment_from(env::vars_os())
+}
+
+fn sidecar_environment_from(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    variables
+        .into_iter()
+        .filter(|(name, _)| is_sidecar_environment_variable(name))
+        .collect()
+}
+
+fn is_sidecar_environment_variable(name: &OsString) -> bool {
+    let name = name.to_string_lossy();
+    SIDECAR_ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn command_array(command: &Value) -> &[Value] {
+    command.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn media_event_error(events: &[MpvEvent], audio_requested: bool) -> Option<MpvError> {
+    events.iter().find_map(|event| match event {
+        MpvEvent::EndFile(EndFileReason::Error | EndFileReason::Unknown) => {
+            Some(if audio_requested {
+                MpvError::MediaAudioLoadFailed
+            } else {
+                MpvError::MediaLoadFailed
+            })
+        }
+        MpvEvent::EndFile(EndFileReason::Eof | EndFileReason::Stop | EndFileReason::Quit) => {
+            Some(MpvError::Exited)
+        }
+        _ => None,
+    })
+}
+
+fn media_file_has_loaded(events: &[MpvEvent]) -> bool {
+    let mut saw_start = false;
+    for event in events {
+        match event {
+            MpvEvent::StartFile => saw_start = true,
+            MpvEvent::FileLoaded if saw_start => return true,
+            MpvEvent::EndFile(_) => saw_start = false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn wait_for_exit(child: &mut dyn SupervisedChild, timeout: Duration) -> bool {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn terminate_child(child: &mut dyn SupervisedChild, forced_exit_timeout: Duration) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+    let _ = wait_for_exit(child, forced_exit_timeout);
+}
+
+enum WorkerCommand {
+    Request {
+        request_id: u64,
+        command: Vec<Value>,
+        response: SyncSender<Result<IpcReply, IpcError>>,
+    },
+    Notify(Vec<Value>),
+}
+
+struct IpcWorker {
+    commands: Sender<WorkerCommand>,
+    request_timeout: Duration,
+}
+
+impl IpcWorker {
+    fn new(mut ipc: Box<dyn IpcConnection>, request_timeout: Duration) -> Self {
+        let (commands, receiver) = mpsc::channel::<WorkerCommand>();
+        // Blocking pipe I/O must never run on the command/UI thread. The worker
+        // is intentionally not joined: closing/killing the child unblocks it.
+        thread::spawn(move || {
+            while let Ok(command) = receiver.recv() {
+                match command {
+                    WorkerCommand::Request {
+                        request_id,
+                        command,
+                        response,
+                    } => {
+                        let _ = response.send(ipc.request(request_id, &command));
+                    }
+                    WorkerCommand::Notify(command) => {
+                        let _ = ipc.notify(&command);
+                    }
+                }
+            }
+        });
+        Self {
+            commands,
+            request_timeout,
+        }
+    }
+
+    fn request_until(
+        &self,
+        request_id: u64,
+        command: &[Value],
+        deadline: Instant,
+    ) -> Result<IpcReply, IpcError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(IpcError::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::Request {
+                request_id,
+                command: command.to_vec(),
+                response,
+            })
+            .map_err(|_| IpcError::Closed)?;
+        match receiver.recv_timeout(remaining.min(self.request_timeout)) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(IpcError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(IpcError::Closed),
+        }
+    }
+
+    fn notify(&self, command: &[Value]) -> Result<(), IpcError> {
+        self.commands
+            .send(WorkerCommand::Notify(command.to_vec()))
+            .map_err(|_| IpcError::Closed)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::os::windows::process::ExitStatusExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::player::media::{validate_media, MediaLoadRequest};
+
+    use super::*;
+
+    const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    pub(crate) struct QuickIpc {
+        events: Vec<MpvEvent>,
+    }
+
+    impl IpcConnection for QuickIpc {
+        fn request(&mut self, _request_id: u64, _command: &[Value]) -> Result<IpcReply, IpcError> {
+            Ok(IpcReply {
+                data: Some(Value::Bool(true)),
+                events: self.events.clone(),
+            })
+        }
+
+        fn notify(&mut self, _command: &[Value]) -> Result<(), IpcError> {
+            Ok(())
+        }
+    }
+
+    struct SlowIpc {
+        delay: Duration,
+    }
+
+    impl IpcConnection for SlowIpc {
+        fn request(&mut self, _request_id: u64, _command: &[Value]) -> Result<IpcReply, IpcError> {
+            thread::sleep(self.delay);
+            Ok(IpcReply {
+                data: Some(Value::Bool(true)),
+                events: Vec::new(),
+            })
+        }
+
+        fn notify(&mut self, _command: &[Value]) -> Result<(), IpcError> {
+            Ok(())
+        }
+    }
+
+    struct TrackListIpc {
+        tracks: Option<Value>,
+        requests: Arc<AtomicUsize>,
+        fail_command: bool,
+        commands: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    impl IpcConnection for TrackListIpc {
+        fn request(&mut self, _request_id: u64, command: &[Value]) -> Result<IpcReply, IpcError> {
+            let previous = self.requests.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(command, &[json!("get_property"), json!("track-list")]);
+            if self.fail_command && previous > 0 {
+                return Err(IpcError::Io);
+            }
+            self.commands
+                .lock()
+                .expect("track list commands")
+                .push(Value::Array(command.to_vec()));
+            Ok(IpcReply {
+                data: self.tracks.clone(),
+                events: Vec::new(),
+            })
+        }
+
+        fn notify(&mut self, _command: &[Value]) -> Result<(), IpcError> {
+            Ok(())
+        }
+    }
+
+    pub(crate) struct FakeChild {
+        pub(crate) exited: bool,
+        pub(crate) kills: Arc<AtomicUsize>,
+        pub(crate) kill_fails: bool,
+        pub(crate) exits_after: Option<Duration>,
+        pub(crate) requested_at: Option<Instant>,
+    }
+
+    impl SupervisedChild for FakeChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            if !self.exited {
+                if let (Some(delay), Some(requested_at)) = (self.exits_after, self.requested_at) {
+                    if requested_at.elapsed() >= delay {
+                        self.exited = true;
+                    }
+                }
+            }
+            if self.exited {
+                Ok(Some(ExitStatus::from_raw(0)))
+            } else {
+                self.requested_at.get_or_insert_with(Instant::now);
+                Ok(None)
+            }
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            if self.kill_fails {
+                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+            }
+            self.exited = true;
+            Ok(())
+        }
+    }
+
+    fn test_timeouts() -> RuntimeTimeouts {
+        RuntimeTimeouts {
+            startup: Duration::from_millis(100),
+            request: Duration::from_millis(50),
+            media_open: Duration::from_millis(60),
+            graceful_exit: Duration::from_millis(20),
+            forced_exit: Duration::from_millis(30),
+        }
+    }
+
+    fn valid_media() -> ValidatedMedia {
+        validate_media(
+            MediaLoadRequest {
+                url: "https://media.example.invalid/video.mkv".to_owned(),
+                headers: Default::default(),
+                audio: None,
+            },
+            MediaPolicy::strict(),
+        )
+        .expect("valid test media")
+    }
+
+    #[test]
+    fn fixed_arguments_have_mandatory_isolation_flags_and_one_wid() {
+        let args = fixed_mpv_arguments(0x1234);
+        let args = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        for required in [
+            "--no-config",
+            "--no-load-scripts",
+            "--no-autoload-files",
+            "--load-unsafe-playlists=no",
+            "--tls-verify=yes",
+            "--ytdl=no",
+            "--network-timeout=15",
+            "--input-ipc-client=fd://0",
+        ] {
+            assert!(args.iter().any(|arg| arg == required), "{required}");
+        }
+        assert_eq!(
+            args.iter().filter(|arg| arg.starts_with("--wid=")).count(),
+            1
+        );
+        assert!(args.iter().any(|arg| arg == "--wid=4660"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--input-ipc-server")));
+        assert!(!args.iter().any(|arg| arg.contains("https://")));
+        assert!(!args.iter().any(|arg| arg.contains(r"\\.\pipe\")));
+    }
+
+    #[test]
+    fn launch_config_requires_absolute_path_hash_and_nonzero_wid() {
+        assert_eq!(
+            MpvLaunchConfig::new(PathBuf::from("mpv.exe"), ZERO_HASH, 1).unwrap_err(),
+            MpvError::InvalidExecutablePath
+        );
+        assert_eq!(
+            MpvLaunchConfig::new(PathBuf::from(r"C:\mpv.exe"), "bad", 1).unwrap_err(),
+            MpvError::InvalidIdentity
+        );
+        assert_eq!(
+            MpvLaunchConfig::new(PathBuf::from(r"C:\mpv.exe"), ZERO_HASH, 0).unwrap_err(),
+            MpvError::InvalidCommand
+        );
+        assert!(
+            MpvLaunchConfig::new(PathBuf::from(r"C:\mpv.exe"), &"ab".repeat(32), isize::MAX)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn track_validation_requires_selected_roles_but_ignores_other_fields() {
+        let muxed = json!([
+            {"type": "video", "selected": true},
+            {"type": "audio", "selected": true}
+        ]);
+        let tracks = TrackSelection::from_value(Some(&muxed)).expect("muxed tracks");
+        assert!(tracks.has_selected(TrackKind::Video, None));
+        assert!(!tracks.has_selected(TrackKind::Audio, Some(true)));
+
+        let dual_and_subtitle = json!([
+            {"type": "video", "selected": true, "external-filename": "secret"},
+            {"type": "audio", "selected": true, "external": true},
+            {"type": "sub", "selected": true, "external": true}
+        ]);
+        let tracks = TrackSelection::from_value(Some(&dual_and_subtitle)).expect("dual tracks");
+        assert!(tracks.has_selected(TrackKind::Audio, Some(true)));
+        assert!(tracks.has_selected(TrackKind::Subtitle, Some(true)));
+        assert!(!format!("{tracks:?}").contains("secret"));
+    }
+
+    #[test]
+    fn track_validation_distinguishes_muxed_and_external_audio() {
+        let muxed = json!([
+            {"type": "video", "selected": true},
+            {"type": "audio", "selected": true, "external": false}
+        ]);
+        let tracks = TrackSelection::from_value(Some(&muxed)).expect("muxed tracks");
+        assert!(tracks.has_selected(TrackKind::Audio, Some(false)));
+        assert!(!tracks.has_selected(TrackKind::Audio, Some(true)));
+
+        let external = json!([
+            {"type": "video", "selected": true},
+            {"type": "audio", "selected": true, "external": true}
+        ]);
+        let tracks = TrackSelection::from_value(Some(&external)).expect("external tracks");
+        assert!(tracks.has_selected(TrackKind::Audio, Some(true)));
+        assert!(!tracks.has_selected(TrackKind::Audio, Some(false)));
+    }
+
+    #[test]
+    fn track_validation_rejects_empty_or_unbounded_track_lists() {
+        assert_eq!(
+            TrackSelection::from_value(Some(&json!([]))),
+            Err(MpvError::MediaLoadFailed)
+        );
+        let too_many = json!((0..257)
+            .map(|_| json!({"type": "video", "selected": true}))
+            .collect::<Vec<_>>());
+        assert_eq!(
+            TrackSelection::from_value(Some(&too_many)),
+            Err(MpvError::MediaLoadFailed)
+        );
+    }
+
+    #[test]
+    fn confirm_loaded_tracks_does_not_require_a_subtitle_track() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(TrackListIpc {
+                tracks: Some(json!([
+                    {"type": "video", "selected": true},
+                    {"type": "audio", "selected": true, "external": false}
+                ])),
+                requests: requests.clone(),
+                fail_command: false,
+                commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            test_timeouts(),
+        );
+
+        runtime
+            .confirm_loaded_tracks(false, true)
+            .expect("video and muxed audio are sufficient");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn confirm_loaded_tracks_still_requires_the_expected_audio_roles() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(TrackListIpc {
+                tracks: Some(json!([
+                    {"type": "video", "selected": true},
+                    {"type": "sub", "selected": true, "external": true}
+                ])),
+                requests: requests.clone(),
+                fail_command: false,
+                commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            RuntimeTimeouts {
+                request: Duration::from_millis(30),
+                ..test_timeouts()
+            },
+        );
+
+        assert_eq!(
+            runtime.confirm_loaded_tracks(false, true),
+            Err(MpvError::MediaLoadFailed)
+        );
+        assert!(requests.load(Ordering::SeqCst) > 1);
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn sha256_parser_accepts_upper_and_lower_hex_only() {
+        assert!(
+            parse_sha256("2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824")
+                .is_some()
+        );
+        assert!(
+            parse_sha256("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+                .is_some()
+        );
+        assert!(
+            parse_sha256("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b982z")
+                .is_none()
+        );
+        assert!(parse_sha256("00").is_none());
+    }
+
+    #[test]
+    fn sha256_pinning_hashes_the_exact_open_file_and_rejects_a_mismatch() {
+        let path = env::current_exe().expect("test executable");
+        // Hashing the test executable avoids depending on an installed mpv.
+        let mut file = File::open(&path).expect("open test executable");
+        let actual = sha256_file_until(&mut file, Instant::now() + Duration::from_secs(5))
+            .expect("hash test executable");
+        drop(file);
+        let pinned = verify_mpv_executable(
+            &path,
+            parse_sha256(ZERO_HASH).expect("zero hash"),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(pinned.err(), Some(MpvError::IdentityMismatch));
+        let verified =
+            verify_mpv_executable(&path, actual, Instant::now() + Duration::from_secs(5))
+                .expect("matching file digest");
+        assert_eq!(
+            verified.path,
+            fs::canonicalize(&path).expect("canonical path")
+        );
+    }
+
+    #[test]
+    fn hashing_observes_the_startup_deadline() {
+        let path = env::current_exe().expect("test executable");
+        let mut file = File::open(path).expect("open test executable");
+        assert_eq!(
+            sha256_file_until(&mut file, Instant::now()).err(),
+            Some(MpvError::StartTimeout)
+        );
+    }
+
+    #[test]
+    fn environment_allowlist_drops_credentials_proxy_and_loader_hooks() {
+        let input = [
+            ("SystemRoot", "C:\\Windows"),
+            ("PATH", "C:\\Windows\\System32"),
+            ("DORIYA_ACCESS_TOKEN", "secret"),
+            ("HTTP_PROXY", "http://proxy.invalid"),
+            ("RUST_LOG", "trace"),
+            ("__COMPAT_LAYER", "RunAsInvoker"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect::<Vec<_>>();
+
+        let kept = sidecar_environment_from(input);
+        assert_eq!(kept.len(), 2);
+        assert!(kept
+            .iter()
+            .any(|(name, value)| { name == "SystemRoot" && value == "C:\\Windows" }));
+        assert!(kept
+            .iter()
+            .any(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case("PATH")));
+        assert!(!kept.iter().any(|(name, _)| {
+            matches!(
+                name.to_string_lossy().to_ascii_uppercase().as_str(),
+                "DORIYA_ACCESS_TOKEN" | "HTTP_PROXY" | "RUST_LOG" | "__COMPAT_LAYER"
+            )
+        }));
+    }
+
+    #[test]
+    fn timeout_contracts_match_w0() {
+        assert_eq!(MPV_STARTUP_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(MPV_IPC_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(MPV_MEDIA_OPEN_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(MPV_GRACEFUL_EXIT_TIMEOUT, Duration::from_millis(1500));
+        assert_eq!(MPV_FORCED_EXIT_TIMEOUT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn subtitle_ipc_shapes_match_the_runtime_allowlist() {
+        let url = "https://media.example.invalid/api/v1/playback/subtitle-sessions/ss_abcdefghijklmnopqrstuv/subtitle.vtt";
+        for command in [
+            vec![json!("sub-add"), json!(url), json!("select")],
+            vec![json!("set_property"), json!("sid"), json!("no")],
+        ] {
+            assert!(crate::player::ipc::command_allowed(&command));
+        }
+    }
+
+    #[test]
+    fn blocking_ipc_timeout_returns_without_joining_the_worker() {
+        let worker = IpcWorker::new(
+            Box::new(SlowIpc {
+                delay: Duration::from_millis(250),
+            }),
+            Duration::from_millis(25),
+        );
+        let started = Instant::now();
+        let result = worker.request_until(
+            1,
+            &[json!("get_property"), json!("pause")],
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(matches!(result, Err(IpcError::Timeout)));
+        assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn ipc_timeout_fails_closed_and_rejects_followup_requests() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: kills.clone(),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(SlowIpc {
+                delay: Duration::from_millis(250),
+            }),
+            RuntimeTimeouts {
+                request: Duration::from_millis(20),
+                forced_exit: Duration::from_millis(20),
+                ..test_timeouts()
+            },
+        );
+
+        let started = Instant::now();
+        assert!(matches!(
+            runtime.command(&[json!("get_property"), json!("pause")]),
+            Err(MpvError::IpcTimeout)
+        ));
+        assert!(matches!(
+            runtime.command(&[json!("get_property"), json!("pause")]),
+            Err(MpvError::Exited)
+        ));
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn ipc_errors_map_to_stable_safe_codes() {
+        assert_eq!(MpvError::from(IpcError::Timeout).code(), "mpv_ipc_timeout");
+        assert_eq!(
+            MpvError::from(IpcError::Protocol).code(),
+            "mpv_ipc_protocol"
+        );
+        assert_eq!(
+            MpvError::from(IpcError::Rejected).code(),
+            "mpv_ipc_rejected"
+        );
+        assert_eq!(MpvError::from(IpcError::Io).code(), "mpv_ipc_io");
+        assert_eq!(MpvError::from(IpcError::Closed).code(), "mpv_ipc_io");
+    }
+
+    #[test]
+    fn media_open_timeout_is_bounded_and_has_a_stable_error() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: kills.clone(),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(QuickIpc { events: Vec::new() }),
+            RuntimeTimeouts {
+                media_open: Duration::from_millis(45),
+                request: Duration::from_millis(10),
+                ..test_timeouts()
+            },
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            runtime.open_media(&valid_media(), MediaPolicy::strict()),
+            Err(MpvError::MediaOpenTimeout)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let report = runtime.stop();
+        assert!(report.forced_termination);
+        assert!(report.exit_confirmed);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn file_loaded_event_completes_media_open_without_second_state_machine() {
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(QuickIpc {
+                events: vec![MpvEvent::StartFile, MpvEvent::FileLoaded],
+            }),
+            test_timeouts(),
+        );
+        let opened = runtime
+            .open_media(&valid_media(), MediaPolicy::strict())
+            .expect("file-loaded event");
+        assert!(opened
+            .events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded)));
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn stop_is_bounded_and_kills_a_child_that_ignores_quit() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: kills.clone(),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(QuickIpc { events: Vec::new() }),
+            test_timeouts(),
+        );
+        let started = Instant::now();
+        let report = runtime.stop();
+        assert!(report.forced_termination);
+        assert!(!report.graceful_exit);
+        assert!(report.exit_confirmed);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn stop_does_not_claim_exit_when_kill_fails() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: kills.clone(),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: true,
+            }),
+            Box::new(QuickIpc { events: Vec::new() }),
+            test_timeouts(),
+        );
+
+        let report = runtime.stop();
+        assert!(report.forced_termination);
+        assert!(!report.exit_confirmed);
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn graceful_exit_confirms_cleanup_before_forced_termination() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: kills.clone(),
+                exits_after: Some(Duration::from_millis(5)),
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(QuickIpc { events: Vec::new() }),
+            test_timeouts(),
+        );
+
+        let report = runtime.stop();
+        assert!(report.graceful_exit);
+        assert!(report.exit_confirmed);
+        assert!(!report.forced_termination);
+        assert_eq!(kills.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn drop_uses_the_same_bounded_cleanup_path() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        {
+            let _runtime = MpvRuntime::from_test_parts(
+                Box::new(FakeChild {
+                    exited: false,
+                    kills: kills.clone(),
+                    exits_after: None,
+                    requested_at: None,
+                    kill_fails: false,
+                }),
+                Box::new(QuickIpc { events: Vec::new() }),
+                test_timeouts(),
+            );
+        }
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn random_pipe_names_are_prefixed_and_unique() {
+        let first = next_pipe_path().expect("first pipe");
+        let second = next_pipe_path().expect("second pipe");
+        let first = first.to_string_lossy();
+        let second = second.to_string_lossy();
+        assert!(first.starts_with(PIPE_NAME_PREFIX));
+        assert_eq!(first.len(), PIPE_NAME_PREFIX.len() + 32);
+        assert_ne!(first, second);
+    }
+}

@@ -6,6 +6,7 @@ import AppIcon from '../components/AppIcon.vue'
 import BiliBadge from '../components/BiliBadge.vue'
 import SmartImage from '../components/SmartImage.vue'
 import EmptyState from '../components/EmptyState.vue'
+import { hasPlayerCapability, platform } from '../platform/index.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,6 +16,8 @@ const siblings = ref([])
 const error = ref('')
 const picked = ref({})
 const hovered = ref(0)
+const nativeShell = platform.kind !== 'web'
+const canPlay = hasPlayerCapability(platform.capabilities)
 
 const season = computed(() => data.value?.item)
 const episodes = computed(() => data.value?.episodes || [])
@@ -38,6 +41,7 @@ function sizeOf(ep) {
   return v?.size ? fmtSize(v.size) : ''
 }
 function playEp(ep) {
+  if (!canPlay) return
   const id = fileOf(ep)
   if (!id) {
     error.value = `「${ep.name || '第 ' + ep.episode + ' 集'}」没有关联的视频文件——请重新扫描媒体库。`
@@ -127,7 +131,11 @@ onMounted(load)
 
       <div class="section-head">
         <h2 class="section-title">剧集列表</h2>
-        <span class="tiny">共 {{ episodes.length }} 集 · 点击任意一集开始播放</span>
+        <span class="tiny">
+          {{ canPlay
+            ? `共 ${episodes.length} 集 · 点击任意一集开始播放`
+            : `共 ${episodes.length} 集 · 当前客户端不可播放` }}
+        </span>
       </div>
 
       <div v-if="episodes.length" class="eps stagger">
@@ -139,14 +147,18 @@ onMounted(load)
         >
           <div class="ep-no">{{ epNo(ep) }}</div>
 
-          <button class="ep-still" :aria-label="`播放 ${ep.name}`" @click="playEp(ep)">
+          <button
+            class="ep-still" :aria-label="canPlay ? `播放 ${ep.name}` : `${ep.name}，当前客户端不可播放`"
+            :disabled="!canPlay"
+            @click="playEp(ep)"
+          >
             <SmartImage v-if="ep.still_path" :src="imgUrl(ep.id, 'still')" :alt="ep.name" :seed="ep.name" />
             <div v-else class="ph">
               <AppIcon name="film" :size="20" :stroke="1.5" />
               <span>{{ epNo(ep) ? `第 ${epNo(ep)} 集` : '剧集' }}</span>
             </div>
             <BiliBadge v-if="ep.source_type === 'bilibili'" />
-            <span class="play-chip"><AppIcon name="play" :size="20" filled /></span>
+            <span v-if="canPlay" class="play-chip"><AppIcon name="play" :size="20" filled /></span>
           </button>
 
           <div class="ep-main">
@@ -171,14 +183,19 @@ onMounted(load)
                 {{ v.label || '默认' }}
               </button>
             </div>
-            <button class="btn play sm" @click="playEp(ep)">
+            <button v-if="canPlay" class="btn play sm" @click="playEp(ep)">
               <AppIcon name="play" :size="14" filled /> 播放
             </button>
           </div>
         </article>
       </div>
 
-      <EmptyState v-else-if="season" icon="tv" title="这一季还没有识别到剧集" text="扫描规则支持「第 1 季 / S01 / 纯数字」等目录结构,重新扫描试试。" />
+      <EmptyState
+        v-else-if="season" icon="tv" title="这一季还没有识别到剧集"
+        :text="nativeShell
+          ? '这一季暂时没有可浏览的剧集。扫描与识别由服务器管理员维护。'
+          : '扫描规则支持「第 1 季 / S01 / 纯数字」等目录结构,重新扫描试试。'"
+      />
     </div>
   </div>
 </template>
@@ -266,6 +283,8 @@ onMounted(load)
 }
 .ep-still :deep(img) { transition: transform var(--t-slow); }
 .ep:hover .ep-still :deep(img) { transform: scale(1.06); }
+.ep-still:disabled { cursor: default; }
+.ep-still:disabled:hover :deep(img) { transform: none; }
 .ep-still .ph {
   display: flex;
   flex-direction: column;

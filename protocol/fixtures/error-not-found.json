@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "not_found",
+    "message": "The requested item was not found.",
+    "details": {
+      "resource": "item"
+    }
+  }
+}

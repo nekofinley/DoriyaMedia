@@ -1,46 +1,41 @@
-// Minimal API client with cookie auth.
-export class ApiError extends Error {
-  constructor(status, message, code = '', details = null) {
-    super(message)
-    this.status = status
-    this.code = code
-    this.details = details
+// Minimal API client; transport and authentication live in the platform layer.
+import { invalidateSession } from './auth.js'
+import { platform } from './platform/index.js'
+
+export { ApiError } from './platform/contract.js'
+
+export function createApiClient(platformClient, options = {}) {
+  const onAuthFailure = options.onAuthFailure || (() => {})
+
+  async function request(method, url, body, requestOptions = {}) {
+    try {
+      return await platformClient.api.request({
+        method,
+        url,
+        body,
+        headers: requestOptions.headers,
+        signal: requestOptions.signal,
+      })
+    } catch (error) {
+      await onAuthFailure(error)
+      throw error
+    }
+  }
+
+  return {
+    get: (url) => request('GET', url),
+    post: (url, body, options) => request('POST', url, body ?? {}, options),
+    put: (url, body) => request('PUT', url, body),
+    del: (url) => request('DELETE', url),
   }
 }
 
-async function request(method, url, body, options = {}) {
-  const opts = { method, credentials: 'include', headers: { ...(options.headers || {}) } }
-  if (body !== undefined) {
-    opts.headers['Content-Type'] = 'application/json'
-    opts.body = JSON.stringify(body)
-  }
-  const resp = await fetch(url, opts)
-  const text = await resp.text()
-  let data = null
-  try { data = text ? JSON.parse(text) : null } catch { data = text }
-  if (!resp.ok) {
-    const payload = data && data.error
-    const message = typeof payload === 'string'
-      ? payload
-      : payload && typeof payload.message === 'string'
-        ? payload.message
-        : `HTTP ${resp.status}`
-    const code = payload && typeof payload.code === 'string' ? payload.code : ''
-    const details = payload && payload.details && typeof payload.details === 'object' ? payload.details : null
-    throw new ApiError(resp.status, message, code, details)
-  }
-  return data
-}
-
-export const api = {
-  get: (url) => request('GET', url),
-  post: (url, body, options) => request('POST', url, body ?? {}, options),
-  put: (url, body) => request('PUT', url, body),
-  del: (url) => request('DELETE', url),
-}
+export const api = createApiClient(platform, { onAuthFailure: invalidateSession })
 
 export function imgUrl(itemId, kind) {
-  return `/api/img/${itemId}/${kind}`
+  // The platform adapter owns the URL shape. Tauri maps this to its fixed
+  // authenticated artwork protocol so the WebView never handles the Bearer.
+  return platform.artworkUrl(itemId, kind)
 }
 
 /** Best available artwork for a card: episode still → backdrop → poster. */

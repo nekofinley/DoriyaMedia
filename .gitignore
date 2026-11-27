@@ -11,6 +11,8 @@ config.json
 
 # scratch dir used when the default TEMP is not writable for esbuild
 .tmp/
+.tmp-w2-subtitle-smoke.*
+.tmp-mpv-ipc-probe.*
 
 # local UI verification sandbox (fixtures, screenshots, seeding)
 .uitest/

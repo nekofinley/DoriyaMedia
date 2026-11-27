@@ -1,12 +1,13 @@
 <script setup>
 import { ref, onMounted, watch, computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, imgUrl, artIf } from '../api.js'
+import { api, artIf } from '../api.js'
 import AppIcon from '../components/AppIcon.vue'
 import PosterCard from '../components/PosterCard.vue'
 import SmartImage from '../components/SmartImage.vue'
 import SkeletonGrid from '../components/SkeletonGrid.vue'
 import EmptyState from '../components/EmptyState.vue'
+import { platform } from '../platform/index.js'
 
 const route = useRoute()
 const libId = computed(() => route.params.id)
@@ -19,6 +20,8 @@ const sort = ref('added')
 const view = ref(localStorage.getItem('dm:libview') || 'grid')
 const loading = ref(false)
 const error = ref('')
+const nativeShell = platform.kind !== 'web'
+const canScan = platform.capabilities.adminSettings === true
 
 const lib = computed(() => libraries.value.find((l) => String(l.id) === String(libId.value)))
 const banner = computed(() => items.value.find((i) => i.backdrop_path) || items.value[0] || null)
@@ -88,7 +91,7 @@ function reset() { search.value = ''; type.value = isSeries.value ? 'show' : '';
         <div class="meta">
           <span class="badge hd"><AppIcon :name="isSeries ? 'tv' : 'film'" :size="12" />{{ isSeries ? '剧集库' : '电影库' }}</span>
           <span class="badge plain">{{ total }} 个条目</span>
-          <span v-if="lib?.path" class="badge plain">路径 {{ lib.path }}</span>
+          <span v-if="!nativeShell && typeof lib?.path === 'string' && lib.path" class="badge plain">路径 {{ lib.path }}</span>
         </div>
       </div>
     </header>
@@ -169,7 +172,9 @@ function reset() { search.value = ''; type.value = isSeries.value ? 'show' : '';
         v-else-if="search || activeFilters"
         icon="search"
         :title="`没有匹配的条目`"
-        text="换个关键词,或清除筛选条件再看看。"
+        :text="nativeShell
+          ? '换个关键词，或清除筛选条件再看看。'
+          : '换个关键词,或清除筛选条件再看看。'"
       >
         <button class="btn" @click="reset">清除筛选</button>
       </EmptyState>
@@ -178,9 +183,11 @@ function reset() { search.value = ''; type.value = isSeries.value ? 'show' : '';
         v-else
         icon="film"
         title="这个媒体库还没有内容"
-        text="到 设置 → 媒体库 点「扫描」,扫描完成后海报就会出现在这里。"
+        :text="nativeShell
+          ? '这个媒体库暂时没有可浏览的条目。扫描和存储源配置由服务器管理员维护。'
+          : '到 设置 → 媒体库 点「扫描」,扫描完成后海报就会出现在这里。'"
       >
-        <router-link to="/settings" class="btn primary"><AppIcon name="scan" :size="16" /> 去设置里扫描</router-link>
+        <router-link v-if="canScan" to="/settings" class="btn primary"><AppIcon name="scan" :size="16" /> 去设置里扫描</router-link>
       </EmptyState>
     </div>
   </div>

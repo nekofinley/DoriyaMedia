@@ -2,7 +2,8 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import SmartImage from './SmartImage.vue'
-import { imgUrl, artIf } from '../api.js'
+import { artIf } from '../api.js'
+import { platform } from '../platform/index.js'
 
 /**
  * Full-bleed cinematic billboard: rotating featured titles with layered scrims,
@@ -20,6 +21,8 @@ let timer = null
 
 const current = computed(() => props.items[index.value] || null)
 const hasMany = computed(() => props.items.length > 1)
+const canUseWebPlayer = computed(() => platform.capabilities.webPlayer === true)
+const playTarget = computed(() => `/item/${current.value?.id}?play=1`)
 
 function start() {
   stop()
@@ -88,11 +91,11 @@ function genresOf(it) {
           </div>
           <p v-if="current.overview" class="ov clamp-3">{{ current.overview }}</p>
           <div class="actions">
-            <router-link :to="`/item/${current.id}?play=1`" class="btn play lg">
+            <router-link v-if="canUseWebPlayer" :to="playTarget" class="btn play lg">
               <AppIcon name="play" :size="17" filled /> 播放
             </router-link>
             <router-link :to="`/item/${current.id}`" class="btn glass lg">
-              <AppIcon name="info" :size="17" /> 详情
+              <AppIcon name="info" :size="17" /> {{ canUseWebPlayer ? '详情' : '查看详情' }}
             </router-link>
           </div>
         </div>

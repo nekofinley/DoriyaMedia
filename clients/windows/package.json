@@ -1,0 +1,21 @@
+{
+  "name": "doriyamedia-windows",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@9.5.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:debug": "tauri build --debug",
+    "tauri": "tauri",
+    "typecheck": "node scripts/check-boundaries.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:rust": "cargo test --workspace --locked"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.5.0",
+    "cross-env": "7.0.3"
+  }
+}
+

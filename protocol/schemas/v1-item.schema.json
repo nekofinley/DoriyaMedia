@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1Item",
+  "$ref": "#/$defs/itemFields",
+  "unevaluatedProperties": false,
+  "$defs": {
+    "itemFields": {
+      "type": "object",
+      "required": [
+        "id",
+        "library_id",
+        "type",
+        "name",
+        "added_at"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "library_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "movie",
+            "show",
+            "season",
+            "episode"
+          ]
+        },
+        "parent_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "original_title": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "year": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "tmdb_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "bgm_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 100000
+        },
+        "poster_path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Local image-cache file name, never a source media path."
+        },
+        "backdrop_path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Local image-cache file name, never a source media path."
+        },
+        "still_path": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Local image-cache file name, never a source media path."
+        },
+        "rating": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "genres": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "JSON-encoded string array used by the existing WebUI data shape."
+        },
+        "season": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "episode": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "air_date": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "added_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source_type": {
+          "type": "string",
+          "enum": [
+            "local",
+            "webdav",
+            "openlist",
+            "bilibili"
+          ]
+        }
+      }
+    }
+  }
+}

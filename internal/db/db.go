@@ -1609,8 +1609,11 @@ func (s *Store) ItemsByLibrary(libraryID int64, typ string, search string, sort 
 		where = append(where, "parent_id IS NULL")
 	}
 	if search != "" {
-		where = append(where, "name LIKE ?")
-		args = append(args, "%"+search+"%")
+		// LIKE folds ASCII case and treats % and _ as wildcards. The v1
+		// contract is a literal, case-sensitive substring match, which instr
+		// provides without a collation and with Unicode-aware character count.
+		where = append(where, "instr(COALESCE(name, ''), ?) > 0")
+		args = append(args, search)
 	}
 	w := strings.Join(where, " AND ")
 	orderBy := "added_at DESC"
@@ -2223,6 +2226,28 @@ func (s *Store) SaveProgress(p *models.Progress) error {
 func (s *Store) ProgressByUser(userID int64) ([]models.Progress, error) {
 	rows, err := s.DB.Query(`SELECT user_id, file_id, item_id, position, duration, updated_at
 		FROM progress WHERE user_id=? AND position > 30 ORDER BY updated_at DESC LIMIT 50`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.Progress
+	for rows.Next() {
+		var p models.Progress
+		if err := rows.Scan(&p.UserID, &p.FileID, &p.ItemID, &p.Position, &p.Duration, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ProgressByUserForClient lists every saved progress row for the native client.
+// The home feed keeps its existing >30s filter so near-zero starts do not appear
+// as continue-watching rows, but the v1 API still needs short media and fresh
+// progress to round-trip across devices.
+func (s *Store) ProgressByUserForClient(userID int64) ([]models.Progress, error) {
+	rows, err := s.DB.Query(`SELECT user_id, file_id, item_id, position, duration, updated_at
+		FROM progress WHERE user_id=? ORDER BY updated_at DESC LIMIT 50`, userID)
 	if err != nil {
 		return nil, err
 	}

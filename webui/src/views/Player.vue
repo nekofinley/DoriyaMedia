@@ -2,6 +2,7 @@
 import { ref, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, detectClient, fmtTime, fmtSize, imgUrl, parseGenres } from '../api.js'
+import { platform } from '../platform/index.js'
 import AppIcon from '../components/AppIcon.vue'
 import BiliBadge from '../components/BiliBadge.vue'
 import SmartImage from '../components/SmartImage.vue'
@@ -11,6 +12,7 @@ import { createDanmaku } from '../danmaku.js'
 
 const route = useRoute()
 const router = useRouter()
+const nativePlayerActive = platform.capabilities.nativePlayer === true
 
 const play = ref(null)
 const error = ref('')
@@ -2193,6 +2195,7 @@ function selectVersion(v) {
 }
 
 watch(() => route.params.fileId, (nv, ov) => {
+  if (nativePlayerActive) return
   if (nv && ov && nv !== ov) {
     // A switch that was catching up belonged to the file being left.
     switchAt.value = 0
@@ -2827,6 +2830,9 @@ function goBack() {
 }
 
 onMounted(() => {
+  // Native playback is mounted by NativePlayer.vue. This guard keeps Web
+  // playback initialization and /api/play requests out of a mistaken mount.
+  if (nativePlayerActive) return
   loadDecision()
   applyVolume()
   window.addEventListener('beforeunload', saveProgress)
@@ -2859,6 +2865,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  if (nativePlayerActive) return
   saveProgress()
   destroyHls()
   closeStats()
@@ -2888,7 +2895,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="playerEl" class="player" :class="[layoutClass, { fs: fsActive, locked, 'hide-ui': chromeHidden }]">
+  <div v-if="!nativePlayerActive" ref="playerEl" class="player" :class="[layoutClass, { fs: fsActive, locked, 'hide-ui': chromeHidden }]">
     <div ref="watchEl" class="watch" :class="{ 'no-side': layout === 'tablet' && !episodes.length }">
       <div class="wmain">
         <!-- ================= the picture ================= -->

@@ -1004,7 +1004,7 @@ git diff --check
 
 **完成与验证**
 
-- S1、S2、S3、S4 全部可播放；直连 30 分钟时服务端 media 出站接近 0。W2 不负责 `direct-dash` 合流。
+- S1、S2、S3、S4 全部可播放；直连 30 分钟时服务端 media 出站接近 0。W2 不负责 `direct-dash` 合流。当前已接通字幕轨道投影、默认/强制轨道优先选择、1-based 切换、关闭字幕、非致命字幕错误和字幕 URL 不下发 WebView 的契约；Rust 204 tests、WebUI 124 tests 和 Windows debug build 在本机通过。真实 Bilibili/OpenList 字幕 capability、ASS/PGS 渲染、真实跨源 VTT 加载以及长时切换矩阵仍未验收。
 - mpv 进程崩溃后应用仍存活，并能提示回退。
 - 验证命令：
 

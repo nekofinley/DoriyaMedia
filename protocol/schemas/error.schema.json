@@ -37,6 +37,7 @@
             "refresh_token_invalid",
             "refresh_reuse_detected",
             "device_not_found",
+            "not_found",
             "invalid_request",
             "unauthenticated",
             "forbidden",

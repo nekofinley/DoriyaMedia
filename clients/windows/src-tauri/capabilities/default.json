@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "No generic Tauri plugins or native capabilities are exposed to the WebView.",
+  "windows": ["main"],
+  "permissions": []
+}

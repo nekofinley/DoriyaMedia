@@ -6,6 +6,8 @@ import SearchOverlay from './SearchOverlay.vue'
 import AccountDialog from './AccountDialog.vue'
 import { api } from '../api.js'
 import { logout as signOut } from '../auth.js'
+import { platform } from '../platform/index.js'
+import { toast } from '../toast.js'
 
 const props = defineProps({
   me: { type: Object, default: null },
@@ -20,6 +22,7 @@ const menuOpen = ref(false)
 const browseOpen = ref(false)
 const searching = ref(false)
 const acctOpen = ref(false)
+const nativeShell = computed(() => platform.kind !== 'web')
 
 const isAdmin = computed(() => props.me?.role === 'admin')
 const movieLib = computed(() => libraries.value.find((l) => l.type === 'movie'))
@@ -30,9 +33,11 @@ const nav = computed(() => {
   const out = [{ label: '首页', to: '/', icon: 'home' }]
   if (movieLib.value) out.push({ label: '电影', to: `/library/${movieLib.value.id}?type=movie`, icon: 'film' })
   if (seriesLib.value) out.push({ label: '剧集', to: `/library/${seriesLib.value.id}?type=show`, icon: 'tv' })
-  out.push({ label: '追番', to: '/bangumi', icon: 'bookmark' })
-  out.push({ label: '求片', to: '/requests', icon: 'inbox' })
-  out.push({ label: '文件', to: '/browse', icon: 'folder' })
+  if (!nativeShell.value) {
+    out.push({ label: '追番', to: '/bangumi', icon: 'bookmark' })
+    out.push({ label: '求片', to: '/requests', icon: 'inbox' })
+    out.push({ label: '文件', to: '/browse', icon: 'folder' })
+  }
   return out
 })
 
@@ -40,8 +45,10 @@ const tabs = computed(() => {
   const out = [{ label: '首页', to: '/', icon: 'home', exact: true }]
   if (movieLib.value) out.push({ label: '电影', to: `/library/${movieLib.value.id}?type=movie`, icon: 'film' })
   if (seriesLib.value) out.push({ label: '剧集', to: `/library/${seriesLib.value.id}?type=show`, icon: 'tv' })
-  out.push({ label: '求片', to: '/requests', icon: 'inbox' })
-  out.push({ label: '文件', to: '/browse', icon: 'folder' })
+  if (!nativeShell.value) {
+    out.push({ label: '求片', to: '/requests', icon: 'inbox' })
+    out.push({ label: '文件', to: '/browse', icon: 'folder' })
+  }
   // The settings backend is the admin's; a viewer gets no tab that would only
   // bounce them back to the home page.
   if (isAdmin.value) out.push({ label: '设置', to: '/settings', icon: 'settings' })
@@ -54,7 +61,10 @@ function onDocClick(e) {
   if (!e.target.closest?.('.menu-wrap')) { menuOpen.value = false; browseOpen.value = false }
 }
 function onKey(e) {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searching.value = true }
+  if (!nativeShell.value && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    searching.value = true
+  }
   if (e.key === 'Escape') { menuOpen.value = false; browseOpen.value = false }
 }
 
@@ -74,7 +84,14 @@ onBeforeUnmount(() => {
 watch(() => route.fullPath, () => { menuOpen.value = false; browseOpen.value = false })
 
 async function logout() {
-  await signOut()
+  try {
+    const result = await signOut()
+    if (result?.notice?.message) {
+      toast.info(`本机已退出；服务器撤销未完成：${result.notice.message}`, 5000)
+    }
+  } catch (e) {
+    toast.err(e.message || '退出登录失败，本机会话未确认清除')
+  }
 }
 
 function pickLibrary(lib) {
@@ -123,7 +140,7 @@ defineExpose({ openSearch: () => { searching.value = true } })
 
       <div class="spacer"></div>
 
-      <button class="icon-btn round" title="搜索 (Ctrl/⌘ + K)" aria-label="搜索" @click="searching = true">
+      <button v-if="!nativeShell" class="icon-btn round" title="搜索 (Ctrl/⌘ + K)" aria-label="搜索" @click="searching = true">
         <AppIcon name="search" :size="19" />
       </button>
 
@@ -141,13 +158,13 @@ defineExpose({ openSearch: () => { searching.value = true } })
                 <div class="tiny">{{ isAdmin ? '管理员' : '用户' }}</div>
               </div>
             </div>
-            <button class="dd-item" @click="menuOpen = false; acctOpen = true">
+            <button v-if="!nativeShell" class="dd-item" @click="menuOpen = false; acctOpen = true">
               <AppIcon name="user" :size="16" /><span class="dd-name">账号设置</span>
             </button>
-            <router-link to="/bangumi" class="dd-item">
+            <router-link v-if="!nativeShell" to="/bangumi" class="dd-item">
               <AppIcon name="bookmark" :size="16" /><span class="dd-name">Bangumi 追番</span>
             </router-link>
-            <router-link to="/requests" class="dd-item">
+            <router-link v-if="!nativeShell" to="/requests" class="dd-item">
               <AppIcon name="inbox" :size="16" /><span class="dd-name">我的求片</span>
             </router-link>
             <router-link v-if="isAdmin" to="/requests/manage" class="dd-item">
@@ -165,8 +182,8 @@ defineExpose({ openSearch: () => { searching.value = true } })
     </div>
   </header>
 
-  <SearchOverlay v-model:open="searching" :libraries="libraries" />
-  <AccountDialog v-model:open="acctOpen" />
+  <SearchOverlay v-if="!nativeShell" v-model:open="searching" :libraries="libraries" />
+  <AccountDialog v-if="!nativeShell" v-model:open="acctOpen" />
 
   <nav class="tabbar">
     <router-link

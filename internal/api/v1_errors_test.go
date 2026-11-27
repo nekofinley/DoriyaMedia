@@ -38,6 +38,7 @@ func TestV1ErrorCodesAndStatuses(t *testing.T) {
 		{V1ErrorMediaSessionNotFound, "media_session_not_found", http.StatusNotFound},
 		{V1ErrorMediaSessionExpired, "media_session_expired", http.StatusGone},
 		{V1ErrorRateLimited, "rate_limited", http.StatusTooManyRequests},
+		{V1ErrorNotFound, "not_found", http.StatusNotFound},
 		{V1ErrorInternal, "internal_error", http.StatusInternalServerError},
 	}
 
@@ -114,6 +115,7 @@ func TestV1ErrorFixturesMatchEnvelope(t *testing.T) {
 		V1ErrorMediaSessionNotFound:  http.StatusNotFound,
 		V1ErrorMediaSessionExpired:   http.StatusGone,
 		V1ErrorForbidden:             http.StatusForbidden,
+		V1ErrorNotFound:              http.StatusNotFound,
 	}
 	files, err := filepath.Glob("../../protocol/fixtures/error-*.json")
 	if err != nil {

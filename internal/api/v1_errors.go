@@ -45,6 +45,12 @@ type v1ErrorBody struct {
 // writeV1Error writes the API v1 error envelope without changing the legacy
 // /api error shape.
 func writeV1Error(w http.ResponseWriter, status int, code V1ErrorCode, message string, details map[string]any) {
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if w.Header().Get("Pragma") == "" {
+		w.Header().Set("Pragma", "no-cache")
+	}
 	writeJSON(w, status, v1ErrorEnvelope{
 		Error: v1ErrorBody{
 			Code:    code,

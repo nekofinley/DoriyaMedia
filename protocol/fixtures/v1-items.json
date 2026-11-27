@@ -1,0 +1,21 @@
+{
+  "items": [
+    {
+      "id": 101,
+      "library_id": 1,
+      "type": "movie",
+      "name": "Example Movie",
+      "original_title": "Example Movie",
+      "year": 2026,
+      "tmdb_id": 12345,
+      "overview": "A safe example overview.",
+      "poster_path": "poster-example.jpg",
+      "backdrop_path": "backdrop-example.jpg",
+      "rating": 8.4,
+      "genres": "[\"Drama\"]",
+      "added_at": "2026-10-26T10:02:00Z",
+      "source_type": "webdav"
+    }
+  ],
+  "total": 1
+}

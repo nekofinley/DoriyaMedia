@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -112,6 +113,271 @@ func TestS2SecurityFixturesUseExistingErrorCodes(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestW1OperationContracts(t *testing.T) {
+	c := testChecker(t)
+	root := testOpenAPI(t, c)
+	normalizeArtworkHeadErrors(t, root)
+	if err := checkW1OperationContracts(root); err != nil {
+		t.Fatalf("W1 operation contracts failed: %v", err)
+	}
+}
+
+func TestW1ArtworkContractAcceptsTargetShape(t *testing.T) {
+	c := testChecker(t)
+	root := testOpenAPI(t, c)
+	normalizeArtworkHeadErrors(t, root)
+	if err := c.checkOpenAPIShape(root); err != nil {
+		t.Fatalf("target artwork contract failed the full OpenAPI gate: %v", err)
+	}
+	if err := c.checkRefs(filepath.Join(c.protocolDir, "openapi.yaml"), root); err != nil {
+		t.Fatalf("target artwork contract failed ref validation: %v", err)
+	}
+}
+
+func TestW1OperationContractMutations(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, map[string]any)
+	}{
+		{
+			name: "wrong success schema",
+			mutate: func(t *testing.T, root map[string]any) {
+				nestedMap(t, root, "paths", "/api/v1/me", "get", "responses",
+					"200", "content", "application/json", "schema")["$ref"] =
+					"#/components/schemas/V1HomeResponse"
+			},
+		},
+		{
+			name: "missing progress request body",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", "/api/v1/progress/{file_id}", "put"),
+					"requestBody")
+			},
+		},
+		{
+			name: "missing 400",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", "/api/v1/libraries", "get", "responses"),
+					"400")
+			},
+		},
+		{
+			name: "missing 404",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", "/api/v1/items", "get", "responses"),
+					"404")
+			},
+		},
+		{
+			name: "wrong operation id",
+			mutate: func(t *testing.T, root map[string]any) {
+				nestedMap(t, root, "paths", "/api/v1/home", "get")["operationId"] =
+					"getHome"
+			},
+		},
+		{
+			name: "missing default",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", "/api/v1/me", "get", "responses"),
+					"default")
+			},
+		},
+		{
+			name: "progress success loses object branch",
+			mutate: func(t *testing.T, root map[string]any) {
+				schema := nestedMap(t, root, "paths", "/api/v1/progress", "get",
+					"responses", "200", "content", "application/json", "schema")
+				oneOf, err := asArray(schema["oneOf"], "$.oneOf")
+				if err != nil {
+					t.Fatal(err)
+				}
+				schema["oneOf"] = oneOf[:1]
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testChecker(t)
+			root := testOpenAPI(t, c)
+			tc.mutate(t, root)
+			if err := checkW1OperationContracts(root); err == nil {
+				t.Fatal("mutated W1 operation contract passed the protocol gate")
+			}
+		})
+	}
+}
+
+func TestW1ArtworkContractMutations(t *testing.T) {
+	const artworkPath = "/api/v1/items/{id}/artwork/{kind}"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, map[string]any)
+	}{
+		{
+			name: "SVG content type",
+			mutate: func(t *testing.T, root map[string]any) {
+				content := nestedMap(t, root, "paths", artworkPath, "get", "responses",
+					"200", "content")
+				content["image/svg+xml"] = map[string]any{
+					"schema": map[string]any{
+						"type":            "string",
+						"contentEncoding": "binary",
+					},
+				}
+			},
+		},
+		{
+			name: "SVG replaces raster type",
+			mutate: func(t *testing.T, root map[string]any) {
+				content := nestedMap(t, root, "paths", artworkPath, "get", "responses",
+					"200", "content")
+				png := content["image/png"]
+				delete(content, "image/png")
+				content["image/svg+xml"] = png
+			},
+		},
+		{
+			name: "GET missing cache header",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "get", "responses",
+					"200", "headers"), "Cache-Control")
+			},
+		},
+		{
+			name: "GET wrong cache header",
+			mutate: func(t *testing.T, root map[string]any) {
+				nestedMap(t, root, "paths", artworkPath, "get", "responses", "200",
+					"headers", "Cache-Control", "schema")["const"] = "private, no-store"
+			},
+		},
+		{
+			name: "GET missing nosniff header",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "get", "responses",
+					"200", "headers"), "X-Content-Type-Options")
+			},
+		},
+		{
+			name: "HEAD declares a body",
+			mutate: func(t *testing.T, root map[string]any) {
+				nestedMap(t, root, "paths", artworkPath, "head", "responses", "200")["content"] =
+					map[string]any{"image/png": map[string]any{}}
+			},
+		},
+		{
+			name: "HEAD missing cache header",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "head", "responses",
+					"200", "headers"), "Cache-Control")
+			},
+		},
+		{
+			name: "HEAD wrong nosniff header",
+			mutate: func(t *testing.T, root map[string]any) {
+				nestedMap(t, root, "paths", artworkPath, "head", "responses", "200",
+					"headers", "X-Content-Type-Options", "schema")["const"] = "sniff"
+			},
+		},
+		{
+			name: "GET missing 404",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "get", "responses"), "404")
+			},
+		},
+		{
+			name: "HEAD missing 500",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "head", "responses"), "500")
+			},
+		},
+		{
+			name: "HEAD error lacks StableError",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "head", "responses", "400"),
+					"$ref")
+			},
+		},
+		{
+			name: "missing raster media type",
+			mutate: func(t *testing.T, root map[string]any) {
+				delete(nestedMap(t, root, "paths", artworkPath, "get", "responses",
+					"200", "content"), "image/avif")
+			},
+		},
+		{
+			name: "kind allows unknown value",
+			mutate: func(t *testing.T, root map[string]any) {
+				parameters, err := asArray(
+					nestedMap(t, root, "paths", artworkPath, "get")["parameters"],
+					"$.parameters")
+				if err != nil {
+					t.Fatal(err)
+				}
+				kind, err := asObject(parameters[1], "$.parameters[1]")
+				if err != nil {
+					t.Fatal(err)
+				}
+				nestedMap(t, kind, "schema")["enum"] =
+					[]any{"poster", "backdrop", "still", "svg"}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testChecker(t)
+			root := testOpenAPI(t, c)
+			normalizeArtworkHeadErrors(t, root)
+			tc.mutate(t, root)
+			if err := checkW1OperationContracts(root); err == nil {
+				t.Fatal("mutated W1 artwork contract passed the protocol gate")
+			}
+		})
+	}
+}
+
+func TestW1ArtworkContractDoesNotRequireSVGDenylistMetadata(t *testing.T) {
+	c := testChecker(t)
+	root := testOpenAPI(t, c)
+	normalizeArtworkHeadErrors(t, root)
+	success := nestedMap(t, root, "paths",
+		"/api/v1/items/{id}/artwork/{kind}", "get", "responses", "200")
+	success["x-forbidden-content-types"] = []any{"image/svg+xml"}
+	if err := checkW1OperationContracts(root); err != nil {
+		t.Fatalf("artwork contract with denylist metadata failed: %v", err)
+	}
+	delete(success, "x-forbidden-content-types")
+	if err := checkW1OperationContracts(root); err != nil {
+		t.Fatalf("artwork content allowlist must reject SVG without denylist metadata: %v", err)
+	}
+}
+
+func TestW1ArtworkContractRequiresEveryErrorStatus(t *testing.T) {
+	const artworkPath = "/api/v1/items/{id}/artwork/{kind}"
+	for _, method := range []string{"get", "head"} {
+		for _, status := range []string{"400", "401", "403", "404", "500", "default"} {
+			t.Run(strings.ToUpper(method)+"_"+status, func(t *testing.T) {
+				c := testChecker(t)
+				root := testOpenAPI(t, c)
+				normalizeArtworkHeadErrors(t, root)
+				delete(nestedMap(t, root, "paths", artworkPath, method, "responses"), status)
+				if err := checkW1OperationContracts(root); err == nil {
+					t.Fatalf("%s artwork contract accepted a missing %s response",
+						strings.ToUpper(method), status)
+				}
+			})
+		}
+	}
+}
+
+func normalizeArtworkHeadErrors(t *testing.T, root map[string]any) {
+	t.Helper()
+	responses := nestedMap(t, root, "paths",
+		"/api/v1/items/{id}/artwork/{kind}", "head", "responses")
+	for _, status := range []string{"400", "401", "403", "404", "500", "default"} {
+		responses[status] = map[string]any{
+			"$ref": "#/components/responses/StableError",
+		}
 	}
 }
 
@@ -910,6 +1176,7 @@ func TestFailureCodeIsRejectedOutsideTerminalFailureStates(t *testing.T) {
 func TestComponentSchemaSetIsClosed(t *testing.T) {
 	c := testChecker(t)
 	root := testOpenAPI(t, c)
+	normalizeArtworkHeadErrors(t, root)
 	if err := c.checkOpenAPIShape(root); err != nil {
 		t.Fatalf("baseline OpenAPI failed: %v", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"doriyamedia/internal/imaging"
 	"doriyamedia/internal/models"
 	"doriyamedia/internal/netproxy"
 	"doriyamedia/internal/source"
@@ -631,25 +632,95 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	name := ""
+	s.serveArtwork(w, r, item, kind)
+}
+
+// artworkPath returns the cached image name for a supported artwork kind. The
+// legacy endpoint historically treated any unknown kind as poster, so keep
+// that behavior here; v1 validates the kind before calling this helper.
+func artworkPath(item *models.Item, kind string) string {
+	if item == nil {
+		return ""
+	}
 	switch kind {
 	case "backdrop":
-		name = item.BackdropPath
+		return item.BackdropPath
 	case "still":
-		name = item.StillPath
+		return item.StillPath
 	default:
-		name = item.PosterPath
+		return item.PosterPath
 	}
-	if name == "" {
-		s.servePlaceholder(w, r, item.Name)
-		return
+}
+
+// serveArtwork serves cached artwork, falling back to the same placeholder the
+// legacy image route has always used. Cached names are bare file names; the
+// base-name handling and root-relative open ensure a malformed database value
+// cannot escape ImagesDir through a path or symlink. Serving the open handle
+// also avoids a validate-then-reopen race.
+func (s *Server) serveArtwork(w http.ResponseWriter, r *http.Request, item *models.Item, kind string) {
+	name := artworkPath(item, kind)
+	if name != "" {
+		file, info, err := s.openArtwork(name)
+		if err == nil {
+			defer file.Close()
+			if mediaType, ok := artworkMediaType(file); ok {
+				w.Header().Set("Content-Type", mediaType)
+			}
+			http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+			return
+		}
 	}
-	full := filepath.Join(s.Cfg.ImagesDir(), filepath.Base(name))
-	if _, err := os.Stat(full); err != nil {
-		s.servePlaceholder(w, r, item.Name)
-		return
+	title := ""
+	if item != nil {
+		title = item.Name
 	}
-	http.ServeFile(w, r, full)
+	s.servePlaceholder(w, r, title)
+}
+
+// artworkMediaType sniffs the already-open handle instead of trusting a
+// possibly stale cache-file suffix. ReadAt leaves the offset at zero for
+// ServeContent's Range and conditional handling.
+func artworkMediaType(file *os.File) (string, bool) {
+	if file == nil {
+		return "", false
+	}
+	// AVIF compatible-brand lists can extend well past 64 bytes.
+	head := make([]byte, 512)
+	n, err := file.ReadAt(head, 0)
+	if err != nil && n == 0 {
+		return "", false
+	}
+	mediaType := imaging.ArtworkContentType(head[:n])
+	return mediaType, mediaType != ""
+}
+
+func (s *Server) openArtwork(name string) (*os.File, os.FileInfo, error) {
+	if s == nil || s.Cfg == nil || name == "" {
+		return nil, nil, os.ErrNotExist
+	}
+	base := filepath.Base(name)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		return nil, nil, os.ErrNotExist
+	}
+	root, err := os.OpenRoot(s.Cfg.ImagesDir())
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	file, err := root.Open(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, os.ErrNotExist
+	}
+	return file, info, nil
 }
 
 func (s *Server) servePlaceholder(w http.ResponseWriter, r *http.Request, title string) {

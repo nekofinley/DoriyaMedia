@@ -8,6 +8,8 @@ import AppFooter from './components/AppFooter.vue'
 import SiteToolbar from './components/SiteToolbar.vue'
 import ToastHost from './components/ToastHost.vue'
 import { ctx } from './site/store.js'
+import { loadSystemInfoForPlatform } from './bootstrapData.js'
+import { platform } from './platform/index.js'
 
 const route = useRoute()
 const version = ref('')
@@ -21,13 +23,13 @@ onMounted(async () => {
   // first paint after a reload honest.
   await loadMe(true)
   if (!me.value) return
+  ctx.user = me.value.name || ''
   try {
-    // The footer names the binary it is talking to. /api/system/info is
-    // authenticated, so it is asked for only once there is a session; if it
-    // fails the footer simply omits the version.
-    version.value = (await api.get('/api/system/info')).version || ''
+    // The legacy system-info route is Web-only. Tauri gets its version from
+    // bootstrap instead of issuing an unmapped Web request.
+    const info = await loadSystemInfoForPlatform(platform, () => api.get('/api/system/info'))
+    version.value = info?.version || ''
     ctx.version = version.value
-    ctx.user = me.value.name || ''
   } catch {}
 })
 </script>

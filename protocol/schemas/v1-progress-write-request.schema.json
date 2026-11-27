@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1ProgressWriteRequest",
+  "description": "Progress write body. The file ID is taken only from the path. Each field has schema-level bounds: duration must be greater than zero and position must be at least zero. JSON Schema 2020-12 cannot portably compare two instance values, so position <= duration is an explicit server-side cross-field validation rule; violating requests return HTTP 400 invalid_request. Do not represent this rule with the non-portable $data keyword.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "position",
+    "duration"
+  ],
+  "properties": {
+    "position": {
+      "type": "number",
+      "minimum": 0
+    },
+    "duration": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    }
+  }
+}

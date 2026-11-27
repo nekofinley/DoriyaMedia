@@ -310,6 +310,9 @@ func (s *Server) handleV1DeviceAuthorizationStart(w http.ResponseWriter, r *http
 	if !s.requireV1DeviceAuthFeature(w, r) {
 		return
 	}
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	if !s.allowV1DeviceRequest(w, s.deviceAuthStartLimiter, clientIP(r), "device_authorization_start") {
 		return
 	}
@@ -386,6 +389,9 @@ func (s *Server) handleV1DeviceAuthorizationStatus(w http.ResponseWriter, r *htt
 	if !s.requireV1DeviceAuthFeature(w, r) {
 		return
 	}
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	authorizationID := strings.TrimSpace(r.PathValue("id"))
 	if !v1AuthorizationIDPattern.MatchString(authorizationID) {
 		writeV1AuthorizationNotFound(w)
@@ -404,6 +410,7 @@ func (s *Server) handleV1DeviceAuthorizationStatus(w http.ResponseWriter, r *htt
 		writeV1Error(w, http.StatusInternalServerError, V1ErrorInternal, "The server could not read the authorization.", nil)
 		return
 	}
+	setV1NoStore(w)
 	writeJSON(w, http.StatusOK, v1DeviceAuthorizationStatusResponse{
 		State:     authorization.State,
 		ExpiresAt: authorization.ExpiresAt,
@@ -412,6 +419,10 @@ func (s *Server) handleV1DeviceAuthorizationStatus(w http.ResponseWriter, r *htt
 
 func (s *Server) handleV1DeviceAuthorizationLookup(w http.ResponseWriter, r *http.Request) {
 	if !s.requireV1DeviceAuthFeature(w, r) {
+		return
+	}
+	query, ok := v1AllowedQuery(w, r, "user_code")
+	if !ok {
 		return
 	}
 	if s.Store == nil {
@@ -426,7 +437,7 @@ func (s *Server) handleV1DeviceAuthorizationLookup(w http.ResponseWriter, r *htt
 	if !s.allowV1DeviceRequest(w, s.deviceAuthLookupLimiter, s.v1DeviceUserIPKey(user, r), "device_authorization_lookup") {
 		return
 	}
-	userCode := strings.TrimSpace(r.URL.Query().Get("user_code"))
+	userCode := strings.TrimSpace(query.Get("user_code"))
 	if userCode == "" {
 		writeV1Error(w, http.StatusBadRequest, V1ErrorInvalidRequest, "user_code is required.", nil)
 		return
@@ -492,6 +503,9 @@ func (s *Server) handleV1DeviceAuthorizationLookup(w http.ResponseWriter, r *htt
 
 func (s *Server) handleV1DeviceAuthorizationDecision(w http.ResponseWriter, r *http.Request) {
 	if !s.requireV1DeviceAuthFeature(w, r) {
+		return
+	}
+	if _, ok := v1AllowedQuery(w, r); !ok {
 		return
 	}
 	if s.Store == nil {
@@ -571,6 +585,7 @@ func (s *Server) handleV1DeviceAuthorizationDecision(w http.ResponseWriter, r *h
 		}
 		return
 	}
+	setV1NoStore(w)
 	writeJSON(w, http.StatusOK, v1DeviceAuthorizationDecisionResponse{State: authorization.State})
 }
 
@@ -612,6 +627,9 @@ func (s *Server) v1RequestScheme(r *http.Request) string {
 
 func (s *Server) handleV1DeviceToken(w http.ResponseWriter, r *http.Request) {
 	if !s.requireV1DeviceAuthFeature(w, r) {
+		return
+	}
+	if _, ok := v1AllowedQuery(w, r); !ok {
 		return
 	}
 	if !s.allowV1DeviceRequest(w, s.deviceAuthTokenLimiter, clientIP(r), "device_token") {
@@ -712,6 +730,9 @@ func (s *Server) handleV1DeviceRefresh(w http.ResponseWriter, r *http.Request) {
 	if !s.requireV1DeviceAuthFeature(w, r) {
 		return
 	}
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	if !s.allowV1DeviceRequest(w, s.deviceAuthRefreshLimiter, clientIP(r), "device_refresh") {
 		return
 	}
@@ -805,6 +826,9 @@ func (s *Server) writeV1DeviceTokenPair(w http.ResponseWriter, pair *models.Devi
 }
 
 func (s *Server) handleV1DeviceLogout(w http.ResponseWriter, r *http.Request, ctx *v1DeviceAccessContext) {
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	if s.Store == nil || ctx == nil || ctx.User == nil || ctx.Device == nil {
 		writeV1Error(w, http.StatusInternalServerError, V1ErrorInternal, "The server could not revoke the device.", nil)
 		return
@@ -822,6 +846,9 @@ func (s *Server) handleV1DeviceLogout(w http.ResponseWriter, r *http.Request, ct
 }
 
 func (s *Server) handleV1DeviceList(w http.ResponseWriter, r *http.Request, ctx *v1DeviceAccessContext) {
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	if s.Store == nil || ctx == nil || ctx.User == nil {
 		writeV1Error(w, http.StatusInternalServerError, V1ErrorInternal, "The server could not list devices.", nil)
 		return
@@ -838,10 +865,14 @@ func (s *Server) handleV1DeviceList(w http.ResponseWriter, r *http.Request, ctx 
 	for _, device := range devices {
 		response.Devices = append(response.Devices, v1NativeDeviceFromModel(device))
 	}
+	setV1NoStore(w)
 	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleV1DeviceDelete(w http.ResponseWriter, r *http.Request, ctx *v1DeviceAccessContext) {
+	if _, ok := v1AllowedQuery(w, r); !ok {
+		return
+	}
 	if s.Store == nil || ctx == nil || ctx.User == nil {
 		writeV1Error(w, http.StatusInternalServerError, V1ErrorInternal, "The server could not revoke the device.", nil)
 		return
@@ -868,6 +899,7 @@ func (s *Server) handleV1DeviceDelete(w http.ResponseWriter, r *http.Request, ct
 		if device.PublicID != deviceID || device.RevokedAt == nil {
 			continue
 		}
+		setV1NoStore(w)
 		writeJSON(w, http.StatusOK, v1DeviceRevocationResponse{
 			DeviceID:  device.PublicID,
 			State:     "revoked",

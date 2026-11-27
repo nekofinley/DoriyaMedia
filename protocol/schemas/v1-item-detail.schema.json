@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1ItemDetail",
+  "description": "Closed detail projection compatible with the existing WebUI item-detail shape. Media files and subtitles never include source paths, source IDs, probe blobs, or configuration.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "item",
+    "library"
+  ],
+  "properties": {
+    "item": {
+      "$ref": "v1-item.schema.json"
+    },
+    "library": {
+      "oneOf": [
+        {
+          "$ref": "v1-library.schema.json"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "seasons": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/season"
+      }
+    },
+    "episodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/episode"
+      }
+    },
+    "show": {
+      "$ref": "v1-item.schema.json"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mediaFile"
+      }
+    }
+  },
+  "$defs": {
+    "version": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "size",
+        "current"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current": {
+          "type": "boolean"
+        }
+      }
+    },
+    "subtitle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "file_id",
+        "embedded",
+        "convertible"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "file_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lang": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "format": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "embedded": {
+          "type": "boolean"
+        },
+        "stream_idx": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "convertible": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mediaSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "audio"
+      ],
+      "properties": {
+        "container": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "number",
+          "minimum": 0
+        },
+        "bit_rate": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "video": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "codec",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "codec": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "frame_rate": {
+              "type": "number",
+              "minimum": 0
+            },
+            "dv_profile": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bit_rate": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "audio": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ordinal",
+              "index",
+              "codec",
+              "selected"
+            ],
+            "properties": {
+              "ordinal": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "codec": {
+                "type": "string"
+              },
+              "lang": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "channels": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "selected": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "mediaFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "size",
+        "mtime",
+        "label",
+        "subtitles"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mtime": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "media": {
+          "$ref": "#/$defs/mediaSummary"
+        },
+        "subtitles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/subtitle"
+          }
+        }
+      }
+    },
+    "season": {
+      "allOf": [
+        {
+          "$ref": "v1-item.schema.json#/$defs/itemFields"
+        },
+        {
+          "type": "object",
+          "required": [
+            "episodes"
+          ],
+          "properties": {
+            "episodes": {
+              "type": "array",
+              "items": {
+                "$ref": "v1-item.schema.json"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "episode": {
+      "allOf": [
+        {
+          "$ref": "v1-item.schema.json#/$defs/itemFields"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "versions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/version"
+              }
+            },
+            "file_id": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

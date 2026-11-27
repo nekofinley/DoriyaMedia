@@ -69,6 +69,18 @@ var requiredFixtures = []string{
 	"error-refresh-reuse.json",
 	"error-csrf-invalid.json",
 	"error-email-verification-required.json",
+	"error-not-found.json",
+	"v1-me.json",
+	"v1-libraries.json",
+	"v1-home.json",
+	"v1-items.json",
+	"v1-item-detail.json",
+	"v1-item-detail-show.json",
+	"v1-item-detail-season.json",
+	"v1-progress.json",
+	"v1-progress-list.json",
+	"v1-progress-write-request.json",
+	"v1-progress-write-response.json",
 }
 
 var requiredSchemas = []string{
@@ -108,6 +120,17 @@ var requiredSchemas = []string{
 	"playback-ticket-state.schema.json",
 	"playback-transport-kind.schema.json",
 	"playback-client-capabilities.schema.json",
+	"v1-me.schema.json",
+	"v1-library.schema.json",
+	"v1-library-list.schema.json",
+	"v1-item.schema.json",
+	"v1-items.schema.json",
+	"v1-item-detail.schema.json",
+	"v1-home.schema.json",
+	"v1-progress.schema.json",
+	"v1-progress-list.schema.json",
+	"v1-progress-write-request.schema.json",
+	"v1-progress-write-response.schema.json",
 }
 
 var expectedErrors = map[string]string{
@@ -130,6 +153,7 @@ var expectedErrors = map[string]string{
 	"error-refresh-reuse.json":               "refresh_reuse_detected",
 	"error-csrf-invalid.json":                "forbidden",
 	"error-email-verification-required.json": "forbidden",
+	"error-not-found.json":                   "not_found",
 }
 
 var fixtureUserCode = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$`)
@@ -139,6 +163,36 @@ type operationExpectation struct {
 	method   string
 	security string
 }
+
+type w1OperationContract struct {
+	path                  string
+	method                string
+	operationID           string
+	successStatus         string
+	successRefs           []string
+	requestRef            string
+	requiredErrorStatuses []string
+	responseKind          w1ResponseKind
+	artworkKinds          []string
+	artworkMediaTypes     []string
+}
+
+type w1ResponseKind string
+
+const (
+	w1ResponseJSON    w1ResponseKind = "json"
+	w1ResponseArtwork w1ResponseKind = "artwork"
+)
+
+var w1ArtworkMediaTypes = []string{
+	"image/png",
+	"image/jpeg",
+	"image/webp",
+	"image/gif",
+	"image/avif",
+}
+
+var w1ArtworkOperationKinds = []string{"poster", "backdrop", "still"}
 
 var expectedOperations = []operationExpectation{
 	{path: "/api/v1/meta", method: "get", security: "public"},
@@ -151,6 +205,15 @@ var expectedOperations = []operationExpectation{
 	{path: "/api/v1/auth/logout", method: "post", security: "bearerAuth"},
 	{path: "/api/v1/devices", method: "get", security: "bearerAuth"},
 	{path: "/api/v1/devices/{id}", method: "delete", security: "bearerAuth"},
+	{path: "/api/v1/me", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/libraries", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/home", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/items", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/items/{id}", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/items/{id}/artwork/{kind}", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/items/{id}/artwork/{kind}", method: "head", security: "bearerAuth"},
+	{path: "/api/v1/progress", method: "get", security: "bearerAuth"},
+	{path: "/api/v1/progress/{file_id}", method: "put", security: "bearerAuth"},
 	{path: "/api/v1/playback/tickets", method: "post", security: "bearerAuth"},
 	{path: "/api/v1/playback/tickets/{id}", method: "get", security: "bearerAuth"},
 	{path: "/api/v1/playback/tickets/{id}/refresh", method: "post", security: "bearerAuth"},
@@ -162,6 +225,91 @@ var expectedOperations = []operationExpectation{
 	{path: "/api/v1/playback/subtitle-sessions/{id}/subtitle.vtt", method: "head", security: "subtitleCapability"},
 	{path: "/api/v1/playback/media-sessions/{id}/subtitle-sessions/{subtitle}", method: "get", security: "mediaAndSubtitleCapability"},
 	{path: "/api/v1/playback/media-sessions/{id}/subtitle-sessions/{subtitle}", method: "head", security: "mediaAndSubtitleCapability"},
+}
+
+var w1RequiredErrorStatuses = []string{"400", "401", "403", "404", "500"}
+
+var w1OperationContracts = []w1OperationContract{
+	{
+		path:                  "/api/v1/me",
+		method:                "get",
+		operationID:           "getV1Me",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1MeResponse"},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/libraries",
+		method:                "get",
+		operationID:           "listV1Libraries",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1LibraryList"},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/home",
+		method:                "get",
+		operationID:           "getV1Home",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1HomeResponse"},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/items",
+		method:                "get",
+		operationID:           "listV1Items",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1ItemsResponse"},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/items/{id}",
+		method:                "get",
+		operationID:           "getV1Item",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1ItemDetail"},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/items/{id}/artwork/{kind}",
+		method:                "get",
+		operationID:           "getV1ItemArtwork",
+		successStatus:         "200",
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+		responseKind:          w1ResponseArtwork,
+		artworkKinds:          w1ArtworkOperationKinds,
+		artworkMediaTypes:     w1ArtworkMediaTypes,
+	},
+	{
+		path:                  "/api/v1/items/{id}/artwork/{kind}",
+		method:                "head",
+		operationID:           "headV1ItemArtwork",
+		successStatus:         "200",
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+		responseKind:          w1ResponseArtwork,
+		artworkKinds:          w1ArtworkOperationKinds,
+		artworkMediaTypes:     w1ArtworkMediaTypes,
+	},
+	{
+		path:          "/api/v1/progress",
+		method:        "get",
+		operationID:   "getV1Progress",
+		successStatus: "200",
+		successRefs: []string{
+			"#/components/schemas/V1ProgressList",
+			"#/components/schemas/V1Progress",
+		},
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
+	{
+		path:                  "/api/v1/progress/{file_id}",
+		method:                "put",
+		operationID:           "putV1Progress",
+		successStatus:         "200",
+		successRefs:           []string{"#/components/schemas/V1ProgressWriteResponse"},
+		requestRef:            "#/components/schemas/V1ProgressWriteRequest",
+		requiredErrorStatuses: w1RequiredErrorStatuses,
+	},
 }
 
 var expectedAuthorizationStates = map[string]string{
@@ -1917,6 +2065,10 @@ func (c *checker) checkOpenAPIShape(value any) error {
 		}
 	}
 
+	if err := checkW1OperationContracts(doc); err != nil {
+		return err
+	}
+
 	metaPath, err := asObject(paths["/api/v1/meta"], "$.paths[/api/v1/meta]")
 	if err != nil {
 		return err
@@ -1980,6 +2132,17 @@ func (c *checker) checkOpenAPIShape(value any) error {
 		"DeviceList":                         "./schemas/device-list.schema.json",
 		"DeviceRevocation":                   "./schemas/device-revocation.schema.json",
 		"AuthenticatedUser":                  "./schemas/auth-user.schema.json",
+		"V1MeResponse":                       "./schemas/v1-me.schema.json",
+		"V1Library":                          "./schemas/v1-library.schema.json",
+		"V1LibraryList":                      "./schemas/v1-library-list.schema.json",
+		"V1Item":                             "./schemas/v1-item.schema.json",
+		"V1ItemsResponse":                    "./schemas/v1-items.schema.json",
+		"V1ItemDetail":                       "./schemas/v1-item-detail.schema.json",
+		"V1HomeResponse":                     "./schemas/v1-home.schema.json",
+		"V1Progress":                         "./schemas/v1-progress.schema.json",
+		"V1ProgressList":                     "./schemas/v1-progress-list.schema.json",
+		"V1ProgressWriteRequest":             "./schemas/v1-progress-write-request.schema.json",
+		"V1ProgressWriteResponse":            "./schemas/v1-progress-write-response.schema.json",
 		"PlaybackTicketState":                "./schemas/playback-ticket-state.schema.json",
 		"PlaybackTransportKind":              "./schemas/playback-transport-kind.schema.json",
 		"PlaybackClientCapabilities":         "./schemas/playback-client-capabilities.schema.json",
@@ -2669,6 +2832,389 @@ func checkPlaybackDeadlineResponses(operation map[string]any, label string) erro
 	return nil
 }
 
+func checkW1OperationContracts(root map[string]any) error {
+	paths, err := requiredObject(root, "paths", "$")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract: %w", err)
+	}
+	seen := make(map[string]string, len(w1OperationContracts))
+	for _, contract := range w1OperationContracts {
+		label := strings.ToUpper(contract.method) + " " + contract.path
+		key := contract.method + " " + contract.path
+		if previous, ok := seen[key]; ok {
+			return fmt.Errorf("W1 operation contract contains duplicate %s declaration after %s", label, previous)
+		}
+		seen[key] = contract.operationID
+
+		operation, err := contractOperation(paths, contract.path, contract.method)
+		if err != nil {
+			return fmt.Errorf("W1 operation contract %s: %w", label, err)
+		}
+		operationID, err := asString(operation["operationId"], label+".operationId")
+		if err != nil {
+			return fmt.Errorf("W1 operation contract %s: %w", label, err)
+		}
+		if operationID != contract.operationID {
+			return fmt.Errorf("W1 operation contract %s operationId must be %q, got %q",
+				label, contract.operationID, operationID)
+		}
+		switch contract.responseKind {
+		case "", w1ResponseJSON:
+			if err := checkW1SuccessResponseSchema(
+				operation, contract, label); err != nil {
+				return err
+			}
+		case w1ResponseArtwork:
+			if err := checkW1ArtworkContract(
+				operation, contract, label); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("W1 operation contract %s has unknown response kind %q",
+				label, contract.responseKind)
+		}
+		if contract.requestRef != "" {
+			requestBody, err := requiredObject(operation, "requestBody", label)
+			if err != nil {
+				return fmt.Errorf("W1 operation contract %s: %w", label, err)
+			}
+			required, err := asBool(requestBody["required"], label+".requestBody.required")
+			if err != nil || !required {
+				return fmt.Errorf("W1 operation contract %s.requestBody.required must be true", label)
+			}
+			if err := checkJSONRequestRef(
+				operation, contract.path, contract.method, contract.requestRef); err != nil {
+				return fmt.Errorf("W1 operation contract: %w", err)
+			}
+		}
+
+		responses, err := asObject(operation["responses"], label+".responses")
+		if err != nil {
+			return fmt.Errorf("W1 operation contract %s: %w", label, err)
+		}
+		for _, status := range contract.requiredErrorStatuses {
+			if err := checkW1StableErrorResponse(responses, status, label); err != nil {
+				return err
+			}
+		}
+		if err := checkW1StableErrorResponse(responses, "default", label); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkW1ArtworkContract(
+	operation map[string]any,
+	contract w1OperationContract,
+	label string,
+) error {
+	responses, err := asObject(operation["responses"], label+".responses")
+	if err != nil {
+		return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+	}
+	success, err := requiredObject(responses, contract.successStatus, label+".responses")
+	if err != nil {
+		return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+	}
+	if err := checkW1ArtworkCacheHeaders(
+		success, label+".responses["+contract.successStatus+"]"); err != nil {
+		return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+	}
+	if contract.method == "head" {
+		if _, exists := success["content"]; exists {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s must not declare a response body",
+				label, contract.successStatus)
+		}
+	} else if err := checkW1ArtworkContent(
+		success, contract, label); err != nil {
+		return err
+	}
+	if err := checkW1ArtworkKindParameter(operation, contract, label); err != nil {
+		return err
+	}
+	if _, exists := operation["requestBody"]; exists {
+		return fmt.Errorf("W1 artwork contract %s must not declare a request body", label)
+	}
+	return nil
+}
+
+func checkW1ArtworkCacheHeaders(response map[string]any, path string) error {
+	headers, err := requiredObject(response, "headers", path)
+	if err != nil {
+		return err
+	}
+	for name, want := range map[string]string{
+		"Cache-Control":          "private, max-age=300",
+		"X-Content-Type-Options": "nosniff",
+	} {
+		header, err := requiredObject(headers, name, path+".headers")
+		if err != nil {
+			return err
+		}
+		schema, err := requiredObject(
+			header, "schema", path+".headers."+name)
+		if err != nil {
+			return err
+		}
+		if got, _ := schema["const"].(string); got != want {
+			return fmt.Errorf("%s.headers.%s.schema.const must be %q, got %q",
+				path, name, want, got)
+		}
+	}
+	return nil
+}
+
+func checkW1ArtworkContent(
+	response map[string]any,
+	contract w1OperationContract,
+	label string,
+) error {
+	if len(contract.artworkMediaTypes) == 0 {
+		return fmt.Errorf("W1 artwork contract %s has no declared success media types", label)
+	}
+	content, err := requiredObject(
+		response, "content",
+		label+".responses["+contract.successStatus+"]")
+	if err != nil {
+		return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+	}
+	seen := make(map[string]bool, len(content))
+	for mediaType := range content {
+		normalized := strings.ToLower(strings.TrimSpace(mediaType))
+		if normalized == "image/svg+xml" {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s must not allow image/svg+xml content",
+				label, contract.successStatus)
+		}
+		if !containsString(contract.artworkMediaTypes, normalized) {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s declares unsupported raster media type %q",
+				label, contract.successStatus, mediaType)
+		}
+		seen[normalized] = true
+
+		mediaTypeValue, err := asObject(
+			content[mediaType],
+			label+".responses["+contract.successStatus+"].content["+mediaType+"]")
+		if err != nil {
+			return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+		}
+		schema, err := requiredObject(
+			mediaTypeValue, "schema",
+			label+".responses["+contract.successStatus+"].content["+mediaType+"]")
+		if err != nil {
+			return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+		}
+		schemaType, err := asString(
+			schema["type"],
+			label+".responses["+contract.successStatus+
+				"].content["+mediaType+"].schema.type")
+		if err != nil || schemaType != "string" {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s %s schema.type must be string",
+				label, contract.successStatus, mediaType)
+		}
+		if encoding, _ := schema["contentEncoding"].(string); encoding != "binary" {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s %s schema.contentEncoding must be binary",
+				label, contract.successStatus, mediaType)
+		}
+	}
+	for _, mediaType := range contract.artworkMediaTypes {
+		if !seen[mediaType] {
+			return fmt.Errorf(
+				"W1 artwork contract %s %s must declare %s content",
+				label, contract.successStatus, mediaType)
+		}
+	}
+	return nil
+}
+
+func checkW1ArtworkKindParameter(
+	operation map[string]any,
+	contract w1OperationContract,
+	label string,
+) error {
+	const pathParameterRef = "#/components/parameters/V1ItemId"
+	parameters, err := asArray(operation["parameters"], label+".parameters")
+	if err != nil {
+		return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+	}
+	foundItemID := false
+	var kindValues []string
+	for i, raw := range parameters {
+		parameter, err := asObject(
+			raw, fmt.Sprintf("%s.parameters[%d]", label, i))
+		if err != nil {
+			return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+		}
+		if ref, _ := parameter["$ref"].(string); ref != "" {
+			if ref != pathParameterRef {
+				return fmt.Errorf(
+					"W1 artwork contract %s parameters[%d] must reference %s, got %q",
+					label, i, pathParameterRef, ref)
+			}
+			if foundItemID {
+				return fmt.Errorf("W1 artwork contract %s repeats %s", label, pathParameterRef)
+			}
+			foundItemID = true
+			continue
+		}
+		if kindValues != nil {
+			return fmt.Errorf("W1 artwork contract %s declares multiple kind parameters", label)
+		}
+		name, err := asString(
+			parameter["name"], fmt.Sprintf("%s.parameters[%d].name", label, i))
+		if err != nil || name != "kind" {
+			return fmt.Errorf("W1 artwork contract %s parameters[%d].name must be kind", label, i)
+		}
+		if location, _ := parameter["in"].(string); location != "path" {
+			return fmt.Errorf("W1 artwork contract %s kind parameter must be in path", label)
+		}
+		required, err := asBool(
+			parameter["required"], fmt.Sprintf("%s.parameters[%d].required", label, i))
+		if err != nil || !required {
+			return fmt.Errorf("W1 artwork contract %s kind parameter must be required", label)
+		}
+		schema, err := requiredObject(
+			parameter, "schema", fmt.Sprintf("%s.parameters[%d]", label, i))
+		if err != nil {
+			return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+		}
+		kindValues, err = stringArray(
+			schema["enum"], fmt.Sprintf("%s.parameters[%d].schema.enum", label, i))
+		if err != nil {
+			return fmt.Errorf("W1 artwork contract %s: %w", label, err)
+		}
+	}
+	if !foundItemID {
+		return fmt.Errorf("W1 artwork contract %s must reference %s", label, pathParameterRef)
+	}
+	if kindValues == nil {
+		return fmt.Errorf("W1 artwork contract %s must declare the kind path parameter", label)
+	}
+	if !sameStringSet(kindValues, contract.artworkKinds) || len(kindValues) != len(contract.artworkKinds) {
+		return fmt.Errorf(
+			"W1 artwork contract %s kind enum must be exactly %v, got %v",
+			label, contract.artworkKinds, kindValues)
+	}
+	return nil
+}
+
+func checkW1SuccessResponseSchema(
+	operation map[string]any,
+	contract w1OperationContract,
+	label string,
+) error {
+	responses, err := asObject(operation["responses"], label+".responses")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+	response, err := requiredObject(responses, contract.successStatus, label+".responses")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+	content, err := requiredObject(
+		response, "content", label+".responses["+contract.successStatus+"]")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+	jsonContent, err := requiredObject(
+		content, "application/json",
+		label+".responses["+contract.successStatus+"].content")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+	schema, err := requiredObject(
+		jsonContent, "schema",
+		label+".responses["+contract.successStatus+
+			"].content[application/json]")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+
+	switch len(contract.successRefs) {
+	case 0:
+		return fmt.Errorf("W1 operation contract %s has no declared success schema", label)
+	case 1:
+		if _, hasOneOf := schema["oneOf"]; hasOneOf {
+			return fmt.Errorf("W1 operation contract %s %s must use the single $ref %s",
+				label, contract.successStatus, contract.successRefs[0])
+		}
+		ref, err := asString(
+			schema["$ref"],
+			label+".responses["+contract.successStatus+
+				"].content[application/json].schema.$ref")
+		if err != nil {
+			return fmt.Errorf("W1 operation contract %s: %w", label, err)
+		}
+		if ref != contract.successRefs[0] {
+			return fmt.Errorf("W1 operation contract %s %s must reference %s, got %q",
+				label, contract.successStatus, contract.successRefs[0], ref)
+		}
+		return nil
+	default:
+		if _, hasRef := schema["$ref"]; hasRef {
+			return fmt.Errorf("W1 operation contract %s %s must use a oneOf of the declared refs",
+				label, contract.successStatus)
+		}
+		rawOneOf, err := asArray(
+			schema["oneOf"],
+			label+".responses["+contract.successStatus+
+				"].content[application/json].schema.oneOf")
+		if err != nil {
+			return fmt.Errorf("W1 operation contract %s: %w", label, err)
+		}
+		if len(rawOneOf) != len(contract.successRefs) {
+			return fmt.Errorf("W1 operation contract %s %s oneOf must contain exactly %d refs",
+				label, contract.successStatus, len(contract.successRefs))
+		}
+		for i, raw := range rawOneOf {
+			choice, err := asObject(raw, fmt.Sprintf(
+				"%s.responses[%s].content[application/json].schema.oneOf[%d]",
+				label, contract.successStatus, i))
+			if err != nil {
+				return fmt.Errorf("W1 operation contract %s: %w", label, err)
+			}
+			ref, err := asString(choice["$ref"], fmt.Sprintf(
+				"%s.responses[%s].content[application/json].schema.oneOf[%d].$ref",
+				label, contract.successStatus, i))
+			if err != nil {
+				return fmt.Errorf("W1 operation contract %s: %w", label, err)
+			}
+			if ref != contract.successRefs[i] {
+				return fmt.Errorf(
+					"W1 operation contract %s %s oneOf[%d] must reference %s, got %q",
+					label, contract.successStatus, i, contract.successRefs[i], ref)
+			}
+		}
+		return nil
+	}
+}
+
+func checkW1StableErrorResponse(
+	responses map[string]any,
+	status, label string,
+) error {
+	raw, ok := responses[status]
+	if !ok {
+		return fmt.Errorf("W1 operation contract %s must declare response %s", label, status)
+	}
+	response, err := asObject(raw, label+".responses["+status+"]")
+	if err != nil {
+		return fmt.Errorf("W1 operation contract %s: %w", label, err)
+	}
+	ref, _ := response["$ref"].(string)
+	if ref != "#/components/responses/StableError" {
+		return fmt.Errorf(
+			"W1 operation contract %s response %s must use #/components/responses/StableError",
+			label, status)
+	}
+	return nil
+}
+
 func checkOperationSecurity(operation map[string]any, path, method, want string) error {
 	label := strings.ToUpper(method) + " " + path
 	raw, ok := operation["security"]
@@ -3077,6 +3623,26 @@ func fixtureSchemaName(name string) (string, error) {
 		return "device-list.schema.json", nil
 	case name == "device-revoked.json":
 		return "device-revocation.schema.json", nil
+	case name == "v1-me.json":
+		return "v1-me.schema.json", nil
+	case name == "v1-libraries.json":
+		return "v1-library-list.schema.json", nil
+	case name == "v1-home.json":
+		return "v1-home.schema.json", nil
+	case name == "v1-items.json":
+		return "v1-items.schema.json", nil
+	case name == "v1-item-detail.json" ||
+		name == "v1-item-detail-show.json" ||
+		name == "v1-item-detail-season.json":
+		return "v1-item-detail.schema.json", nil
+	case name == "v1-progress.json":
+		return "v1-progress.schema.json", nil
+	case name == "v1-progress-list.json":
+		return "v1-progress-list.schema.json", nil
+	case name == "v1-progress-write-request.json":
+		return "v1-progress-write-request.schema.json", nil
+	case name == "v1-progress-write-response.json":
+		return "v1-progress-write-response.schema.json", nil
 	case name == "ticket-create-request.json":
 		return "playback-ticket-create-request.schema.json", nil
 	case name == "media-session.json":

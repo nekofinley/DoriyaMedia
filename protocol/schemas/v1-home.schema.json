@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1HomeResponse",
+  "description": "Closed home-feed projection compatible with the existing WebUI home shape. All collection fields are arrays and are never null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "continue_watching",
+    "recent_movies",
+    "recent_shows",
+    "movie_total",
+    "show_total",
+    "libraries"
+  ],
+  "properties": {
+    "continue_watching": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "$ref": "#/$defs/continueWatching"
+      }
+    },
+    "recent_movies": {
+      "type": "array",
+      "maxItems": 18,
+      "items": {
+        "$ref": "v1-item.schema.json"
+      }
+    },
+    "recent_shows": {
+      "type": "array",
+      "maxItems": 18,
+      "items": {
+        "$ref": "v1-item.schema.json"
+      }
+    },
+    "movie_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "show_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "libraries": {
+      "type": "array",
+      "items": {
+        "$ref": "v1-library.schema.json"
+      }
+    }
+  },
+  "$defs": {
+    "continueWatching": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "item",
+        "file_id",
+        "position",
+        "duration",
+        "percent"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "v1-item.schema.json"
+        },
+        "file_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "position": {
+          "type": "number",
+          "minimum": 0
+        },
+        "duration": {
+          "type": "number",
+          "minimum": 0
+        },
+        "percent": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

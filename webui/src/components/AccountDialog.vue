@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { api, fmtRelative } from '../api.js'
-import { me, resetAuth, logout } from '../auth.js'
+import { me, logout } from '../auth.js'
 import AppIcon from './AppIcon.vue'
 import { toast } from '../toast.js'
 
@@ -249,9 +249,16 @@ async function changePassword() {
   }
 }
 
-function signOut() {
+async function signOut() {
   close()
-  logout()
+  try {
+    const result = await logout()
+    if (result?.notice?.message) {
+      toast.info(`本机已退出；服务器撤销未完成：${result.notice.message}`, 5000)
+    }
+  } catch (e) {
+    toast.err(e.message || '退出登录失败，本机会话未确认清除')
+  }
 }
 </script>
 

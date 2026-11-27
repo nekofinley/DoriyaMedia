@@ -284,6 +284,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/devices", s.requireV1DeviceAccess(s.handleV1DeviceList))
 	mux.HandleFunc("DELETE /api/v1/devices/{id}", s.requireV1DeviceAccess(s.handleV1DeviceDelete))
 
+	// Read-only library browsing and per-user playback progress. These return
+	// closed, native-client DTOs; source configuration and media paths never
+	// cross this boundary.
+	mux.HandleFunc("GET /api/v1/me", s.requireV1DeviceAccess(s.handleV1Me))
+	mux.HandleFunc("GET /api/v1/libraries", s.requireV1DeviceAccess(s.handleV1Libraries))
+	mux.HandleFunc("GET /api/v1/home", s.requireV1DeviceAccess(s.handleV1Home))
+	mux.HandleFunc("GET /api/v1/items", s.requireV1DeviceAccess(s.handleV1Items))
+	mux.HandleFunc("GET /api/v1/items/{id}", s.requireV1DeviceAccess(s.handleV1Item))
+	mux.HandleFunc("GET /api/v1/items/{id}/artwork/{kind}", s.requireV1DeviceAccess(s.handleV1ItemArtwork))
+	mux.HandleFunc("GET /api/v1/progress", s.requireV1DeviceAccess(s.handleV1Progress))
+	mux.HandleFunc("PUT /api/v1/progress/{file_id}", s.requireV1DeviceAccess(s.handleV1PutProgress))
+
 	// Playback tickets and capability-addressed media. The media-session routes
 	// intentionally do not accept a Bearer token: the high-entropy path
 	// capability is the media credential and is redacted by the log middleware.
@@ -420,7 +432,113 @@ func (s *Server) Handler() http.Handler {
 	// static SPA
 	mux.HandleFunc("/", s.serveStatic)
 
-	return logMiddleware(mux)
+	return logMiddleware(v1RoutingErrorMiddleware(mux, newV1RouteMatcher()))
+}
+
+type v1RouteSpec struct {
+	path    string
+	methods []string
+}
+
+var v1Routes = []v1RouteSpec{
+	{path: "/api/v1/meta", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/auth/device/authorizations", methods: []string{http.MethodPost}},
+	{path: "/api/v1/auth/device/authorizations/lookup", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/auth/device/authorizations/{id}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/auth/device/authorizations/{id}/decision", methods: []string{http.MethodPost}},
+	{path: "/api/v1/auth/device/token", methods: []string{http.MethodPost}},
+	{path: "/api/v1/auth/refresh", methods: []string{http.MethodPost}},
+	{path: "/api/v1/auth/logout", methods: []string{http.MethodPost}},
+	{path: "/api/v1/devices", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/devices/{id}", methods: []string{http.MethodDelete}},
+	{path: "/api/v1/me", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/libraries", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/home", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/items", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/items/{id}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/items/{id}/artwork/{kind}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/progress", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/progress/{file_id}", methods: []string{http.MethodPut}},
+	{path: "/api/v1/playback/tickets", methods: []string{http.MethodPost}},
+	{path: "/api/v1/playback/tickets/{id}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/playback/tickets/{id}/refresh", methods: []string{http.MethodPost}},
+	{path: "/api/v1/playback/media-sessions/{id}/stream", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/playback/media-sessions/{id}/index.m3u8", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/playback/media-sessions/{media}/subtitle-sessions/{sub}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/playback/media-sessions/{id}/{segment}", methods: []string{http.MethodGet, http.MethodHead}},
+	{path: "/api/v1/playback/subtitle-sessions/{id}/subtitle.vtt", methods: []string{http.MethodGet, http.MethodHead}},
+}
+
+const v1RouteMethodsHeader = "X-Doriya-V1-Route-Methods"
+
+type v1RouteMatcher struct {
+	mux *http.ServeMux
+}
+
+func newV1RouteMatcher() *v1RouteMatcher {
+	mux := http.NewServeMux()
+	for _, route := range v1Routes {
+		route := route
+		mux.HandleFunc(route.path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(v1RouteMethodsHeader, strings.Join(route.methods, ","))
+		})
+	}
+	return &v1RouteMatcher{mux: mux}
+}
+
+func (m *v1RouteMatcher) match(r *http.Request) ([]string, bool) {
+	probe := &v1RouteProbe{header: make(http.Header)}
+	m.mux.ServeHTTP(probe, r)
+	raw := probe.Header().Get(v1RouteMethodsHeader)
+	if raw == "" {
+		return nil, false
+	}
+	return strings.Split(raw, ","), true
+}
+
+type v1RouteProbe struct {
+	header http.Header
+}
+
+func (w *v1RouteProbe) Header() http.Header         { return w.header }
+func (w *v1RouteProbe) Write(p []byte) (int, error) { return len(p), nil }
+func (w *v1RouteProbe) WriteHeader(int)             {}
+
+// v1RoutingErrorMiddleware returns stable JSON envelopes for unknown v1 paths
+// and method mismatches instead of falling through to the SPA or ServeMux's
+// plain-text errors.
+func v1RoutingErrorMiddleware(next http.Handler, routes *v1RouteMatcher) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/v1") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		methods, known := routes.match(r)
+		if !known {
+			writeV1Error(w, http.StatusNotFound, V1ErrorNotFound,
+				"The requested resource does not exist.", nil)
+			return
+		}
+		if !v1MethodAllowed(r.Method, methods) {
+			w.Header().Set("Allow", strings.Join(methods, ", "))
+			writeV1Error(w, http.StatusMethodNotAllowed, V1ErrorInvalidRequest,
+				"The HTTP method is not supported for this resource.", nil)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func v1MethodAllowed(method string, allowed []string) bool {
+	for _, candidate := range allowed {
+		if method == candidate {
+			return true
+		}
+		if method == http.MethodHead && candidate == http.MethodGet {
+			return true
+		}
+	}
+	return false
 }
 
 func logMiddleware(next http.Handler) http.Handler {

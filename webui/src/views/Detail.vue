@@ -7,6 +7,7 @@ import BiliBadge from '../components/BiliBadge.vue'
 import SmartImage from '../components/SmartImage.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { toast } from '../toast.js'
+import { hasPlayerCapability, platform } from '../platform/index.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -17,6 +18,11 @@ const busy = ref(false)
 const expanded = ref(false)
 const pinOpen = ref(false)
 const pinBGM = ref('')
+const nativeShell = platform.kind !== 'web'
+const canPlay = hasPlayerCapability(platform.capabilities)
+const emptyOverview = nativeShell
+  ? '暂无简介。'
+  : '暂无简介。可以在右上角「重新识别」用 TMDB / Bangumi 补全信息。'
 
 const item = computed(() => data.value?.item)
 const library = computed(() => data.value?.library)
@@ -42,7 +48,9 @@ async function load() {
   try {
     data.value = await api.get(`/api/items/${route.params.id}`)
     if (files.value.length) selectedFile.value = files.value[0].id
-    if (route.query.play === '1' && files.value.length) play()
+    if (route.query.play === '1' && files.value.length && canPlay) {
+      play()
+    }
   } catch (e) {
     error.value = e.message
   }
@@ -50,6 +58,7 @@ async function load() {
 onMounted(load)
 
 function play() {
+  if (!canPlay) return
   const f = currentFile.value
   if (!f) return
   router.push(`/play/${f.id}`)
@@ -91,6 +100,11 @@ function seasonBackdrop(s) {
   if (!ep) return ''
   return ep.still_path ? imgUrl(ep.id, 'still') : artIf(ep, 'backdrop')
 }
+
+/** v1 file DTOs omit source paths; only show a real legacy Web path. */
+function fileLocation(f) {
+  return !nativeShell && typeof f?.path === 'string' ? f.path : ''
+}
 </script>
 
 <template>
@@ -130,25 +144,29 @@ function seasonBackdrop(s) {
             <span v-for="g in genres" :key="g" class="badge plain">{{ g }}</span>
           </div>
 
-          <p class="overview" :class="{ open: expanded }">{{ item.overview || '暂无简介。可以在右上角「重新识别」用 TMDB / Bangumi 补全信息。' }}</p>
+          <p class="overview" :class="{ open: expanded }">{{ item.overview || emptyOverview }}</p>
           <button v-if="(item.overview || '').length > 120" class="more-link" @click="expanded = !expanded">
             {{ expanded ? '收起' : '展开全部' }}
             <AppIcon :name="expanded ? 'chevronUp' : 'chevronDown'" :size="13" />
           </button>
 
           <div class="actions">
-            <button v-if="!isShow" class="btn play lg" :disabled="!currentFile" @click="play">
+            <button v-if="!isShow" class="btn play lg" :disabled="!currentFile || !canPlay" @click="play">
               <AppIcon name="play" :size="17" filled /> 播放
             </button>
-            <router-link v-else-if="seasons.length" :to="`/season/${seasons[0].id}`" class="btn play lg">
-              <AppIcon name="play" :size="17" filled /> 开始观看
+            <router-link
+              v-else-if="seasons.length" :to="`/season/${seasons[0].id}`"
+              class="btn lg" :class="{ play: canPlay }"
+            >
+              <AppIcon :name="canPlay ? 'play' : 'tv'" :size="17" :filled="canPlay" />
+              {{ isShow ? (canPlay ? '开始观看' : '查看剧集') : '选择剧集' }}
             </router-link>
 
-            <button class="btn lg" :disabled="busy" @click="refresh">
+            <button v-if="!nativeShell" class="btn lg" :disabled="busy" @click="refresh">
               <AppIcon name="refresh" :size="16" :class="{ spin: busy }" /> {{ busy ? '识别中…' : '重新识别' }}
             </button>
 
-            <div class="pin-wrap">
+            <div v-if="!nativeShell" class="pin-wrap">
               <button class="btn lg" :class="{ on: pinOpen }" @click="pinOpen = !pinOpen">
                 <AppIcon name="wand" :size="16" /> 按 ID 匹配
               </button>
@@ -163,6 +181,11 @@ function seasonBackdrop(s) {
                 </div>
               </Transition>
             </div>
+          </div>
+
+          <div v-if="!canPlay" class="flash warn">
+            <AppIcon name="alert" :size="16" />
+            Windows 原生播放将在 W2 接入；W1 仅支持媒体库、季/集和详情浏览。
           </div>
 
           <div v-if="matched" class="matched tiny"><AppIcon name="link" :size="13" /> 已匹配 {{ matched }}</div>
@@ -189,7 +212,7 @@ function seasonBackdrop(s) {
                 <SmartImage v-if="seasonBackdrop(s)" :src="seasonBackdrop(s)" :alt="s.name" :seed="s.name" />
                 <div v-else class="ph"><span>{{ seasonLabel(s) }}</span></div>
                 <BiliBadge v-if="s.source_type === 'bilibili'" />
-                <span class="play-chip"><AppIcon name="play" :size="15" filled /></span>
+                <span v-if="canPlay" class="play-chip"><AppIcon name="play" :size="15" filled /></span>
               </div>
               <div class="meta">
                 <div class="n truncate">{{ seasonLabel(s) }}</div>
@@ -198,7 +221,12 @@ function seasonBackdrop(s) {
             </router-link>
           </div>
         </section>
-        <EmptyState v-else icon="tv" title="还没有识别到季" text="重新扫描媒体库,或检查目录命名是否符合「第 1 季 / S01」这类结构。" />
+        <EmptyState
+          v-else icon="tv" title="还没有识别到季"
+          :text="nativeShell
+            ? '这个剧集暂时没有可浏览的季。扫描与识别由服务器管理员维护。'
+            : '重新扫描媒体库,或检查目录命名是否符合「第 1 季 / S01」这类结构。'"
+        />
       </template>
 
       <!-- ================= movie / episode: files ================= -->
@@ -206,7 +234,9 @@ function seasonBackdrop(s) {
         <section v-if="files.length" v-reveal class="section files-section">
           <div class="section-head">
             <h2 class="section-title">文件与版本</h2>
-            <span class="tiny">{{ files.length }} 个可播放文件</span>
+            <span class="tiny">
+              {{ nativeShell ? `${files.length} 个媒体文件` : `${files.length} 个可播放文件` }}
+            </span>
           </div>
 
           <div class="files-layout">
@@ -220,7 +250,7 @@ function seasonBackdrop(s) {
                 <span class="check"><AppIcon name="check" :size="13" /></span>
                 <span class="v-main">
                   <span class="v-label truncate">{{ f.label || '默认版本' }}</span>
-                  <span class="tiny truncate">{{ f.path }}</span>
+                  <span v-if="fileLocation(f)" class="tiny truncate">{{ fileLocation(f) }}</span>
                 </span>
                 <span class="v-side">
                   <span class="tiny num">{{ fmtSize(f.size) }}</span>
@@ -269,11 +299,14 @@ function seasonBackdrop(s) {
                 </div>
               </div>
 
-              <button class="btn play block mt-4" :disabled="!currentFile" @click="play">
+              <button
+                v-if="canPlay || !nativeShell" class="btn play block mt-4"
+                :disabled="!currentFile" @click="play"
+              >
                 <AppIcon name="play" :size="16" filled /> 播放这个版本
               </button>
 
-              <div class="play-hint tiny">
+              <div v-if="!nativeShell" class="play-hint tiny">
                 <AppIcon name="sparkles" :size="12" />
                 播放时自动判断 302 直连 / 代理 / HLS 转封装,无需手动选择。
               </div>
@@ -282,8 +315,10 @@ function seasonBackdrop(s) {
         </section>
 
         <EmptyState
-          v-else icon="file" title="没有找到视频文件"
-          text="条目已识别,但没有关联的媒体文件。到设置里对该媒体库重新扫描一次。"
+          v-else icon="file" :title="nativeShell ? '没有找到媒体文件' : '没有找到视频文件'"
+          :text="nativeShell
+            ? '条目已识别，但没有可浏览的媒体文件。扫描由服务器管理员维护。'
+            : '条目已识别,但没有关联的媒体文件。到设置里对该媒体库重新扫描一次。'"
         />
       </template>
     </div>

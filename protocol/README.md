@@ -6,6 +6,7 @@ This directory is the source of truth for DoriyaMedia Android and Windows client
 
 - S1 publishes `GET /api/v1/meta` and the shared stable error envelope.
 - S2 publishes and implements the OAuth-like device authorization, PKCE S256, rotating token, refresh-family revocation, CSRF/same-origin approval protection, email-verification gate, and device-management contract.
+- W1 publishes and implements the device-authenticated read-only identity, library, home, item, and per-user progress endpoints. The W1 client/device acceptance matrix remains open.
 - S3 publishes and implements the playback ticket, server-proxy, server-HLS, and independent subtitle-authorization contracts.
 - The S3 baseline transports are `direct-http`, `server-proxy`, and `server-hls`.
 - S5 adds `direct-dash` as a default-disabled, capability-gated additive transport under contract version `1`. It is issued only when the server flag, device policy, multipart source eligibility, and `client.supports_dash_merge=true` all agree.
@@ -21,7 +22,7 @@ The values below are the contract fixture baseline. A server reports its actual 
 
 | Contract version | Windows minimum | Android minimum | Status |
 | --- | --- | --- | --- |
-| 1 | 0.1.0 | 0.1.0 | S1/S2 implemented; S3 playback and S3.5 subtitle authorization implemented; S5 direct-dash server contract implemented default-off, with client/device acceptance still open |
+| 1 | 0.1.0 | 0.1.0 | S1/S2 and W1 implemented; S3 playback and S3.5 subtitle authorization implemented; S5 direct-dash server contract implemented default-off, with client/device acceptance still open |
 
 ## Files
 
@@ -30,6 +31,7 @@ The values below are the contract fixture baseline. A server reports its actual 
 - `schemas/error.schema.json`: Stable error envelope and closed error-code enum.
 - `schemas/device-*.schema.json`: Device authorization requests, responses, states, and metadata.
 - `schemas/auth-*.schema.json`: Token-pair and authenticated-user response shapes.
+- `schemas/v1-*.schema.json`: Closed W1 identity, library, home, item-detail, progress, and progress-write DTOs.
 - `schemas/playback-ticket.schema.json`: Closed safe GET projection; it cannot carry a transport description.
 - `schemas/playback-ticket-issuance.schema.json`: One-time create/refresh response; only `consuming` can carry a transport.
 - `schemas/playback-ticket-create-request.schema.json`: Closed ticket-create request.
@@ -122,6 +124,42 @@ Authorization states are `pending | authorized | denied | consumed | expired`.
 - Lookup and decision accept only the Web session alternatives.
 - Logout, device management, and playback ticket control accept only device Bearer authentication.
 - The server-proxy media endpoint accepts neither bearer nor cookie credentials; its path capability is the only credential.
+
+## W1 Library Contract
+
+### Endpoints
+
+| Method | Path | Authentication | Success schema |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/me` | device Bearer | `V1MeResponse` |
+| `GET` | `/api/v1/libraries` | device Bearer | `V1LibraryList` |
+| `GET` | `/api/v1/home` | device Bearer | `V1HomeResponse` |
+| `GET` | `/api/v1/items` | device Bearer | `V1ItemsResponse` |
+| `GET` | `/api/v1/items/{id}` | device Bearer | `V1ItemDetail` |
+| `GET`/`HEAD` | `/api/v1/items/{id}/artwork/{kind}` | device Bearer | cached PNG/JPEG/WebP/GIF/AVIF |
+| `GET` | `/api/v1/progress` | device Bearer | `V1ProgressList` or `V1Progress` when `file_id` is present |
+| `PUT` | `/api/v1/progress/{file_id}` | device Bearer | `V1ProgressWriteResponse` |
+
+Every W1 success response uses a closed schema and no-store headers. The checker binds each path and method to its exact operation ID and success `$ref`; the progress collection/detail overload is bound to its exact two-branch `oneOf`.
+
+Artwork is the one W1 response with media bytes rather than a JSON DTO. `kind`
+is exactly `poster`, `backdrop`, or `still`. Hidden `__browse__` libraries and
+unknown items return `404 not_found`; an absent or unreadable cached file also
+returns `404 not_found` and uses `Cache-Control: no-store`. Cached bytes that do
+not match a raster image magic (including SVG/HTML) are treated as absent.
+Success responses use
+`Cache-Control: private, max-age=300` and `X-Content-Type-Options: nosniff`.
+Native clients must reject SVG and other non-raster content, validate the image
+magic bytes, cap the body, and request the bytes from Rust rather than exposing
+the device Bearer to the WebView.
+
+The server derives the artwork `Content-Type` from the opened file's magic, not
+from its cache-file extension, so historical `.jpg` names that hold PNG/WebP/
+AVIF bytes remain usable. New caches use the detected canonical extension.
+
+All W1 operations declare `400`, `401`, `403`, `404`, `500`, and `default` with the stable error envelope. `400` is `invalid_request` for unknown, repeated, malformed, or out-of-range query/path/body input. `401` distinguishes invalid/expired credentials (`unauthenticated`) from device revocation (`device_revoked`). `403` covers account/email policy rejection (`forbidden`) and a per-device feature override (`feature_disabled`). `404` is `feature_disabled` when the global native-client or device-authentication gate is disabled, and is `not_found` when an item or file is missing. `500` is `internal_error`. The `PUT` operation additionally requires the exact `V1ProgressWriteRequest` request-body schema.
+
+`V1ProgressWriteRequest` applies the portable field bounds `position >= 0` and `duration > 0`. JSON Schema 2020-12 cannot portably compare `position` and `duration`, so `position <= duration` remains a required server-side cross-field check that returns `400 invalid_request`; the schema does not use the non-portable `$data` keyword.
 
 ## Playback Tickets
 
@@ -298,4 +336,4 @@ Run from the repository root:
 git diff --check
 ```
 
-The checker validates required schema/fixture files, the complete endpoint set, JSON Schema draft 2020-12 fixtures, `$ref` targets, S2 CSRF conditions and headers, token-lifetime bounds, email-gate mappings, S3/S5 state/error/transport sets, direct-dash video/audio pair constraints, safe GET projection, forbidden create-request fields, empty-audio support, media path capability, and GET/HEAD media response shape.
+The checker validates required schema/fixture files, the complete endpoint set, JSON Schema draft 2020-12 fixtures, `$ref` targets, S2 CSRF conditions and headers, token-lifetime bounds, email-gate mappings, W1 operation IDs/success schemas/request schemas/error-status matrices, S3/S5 state/error/transport sets, direct-dash video/audio pair constraints, safe GET projection, forbidden create-request fields, empty-audio support, media path capability, and GET/HEAD media response shape.

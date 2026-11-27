@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1ProgressList",
+  "description": "Recent progress entries for the authenticated device user. Other users' rows and user_id are never included.",
+  "type": "array",
+  "maxItems": 50,
+  "items": {
+    "$ref": "v1-progress.schema.json"
+  }
+}

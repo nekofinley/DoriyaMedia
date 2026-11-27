@@ -222,6 +222,7 @@ func v1IssueDevice(t *testing.T, base string, web *http.Client, name string) (ma
 	if token.Status != http.StatusOK {
 		t.Fatalf("token %q status = %d, want 200; body %s", name, token.Status, token.Body)
 	}
+	v1AssertNoStore(t, token.Header, "device token")
 	return startJSON, token.JSON
 }
 
@@ -264,6 +265,22 @@ func v1AssertError(t *testing.T, resp v1HTTPResponse, status int, code V1ErrorCo
 	if got := v1ErrorCode(t, resp); got != string(code) {
 		t.Fatalf("error code = %q, want %q; body %s", got, code, resp.Body)
 	}
+}
+
+func v1AssertNoStore(t *testing.T, header http.Header, label string) {
+	t.Helper()
+	if got := header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("%s Cache-Control = %q, want no-store", label, got)
+	}
+	if got := header.Get("Pragma"); got != "no-cache" {
+		t.Errorf("%s Pragma = %q, want no-cache", label, got)
+	}
+}
+
+func v1AssertInvalidQuery(t *testing.T, resp v1HTTPResponse, label string) {
+	t.Helper()
+	v1AssertError(t, resp, http.StatusBadRequest, V1ErrorInvalidRequest)
+	v1AssertNoStore(t, resp.Header, label)
 }
 
 func v1Keys(body map[string]any) []string {
@@ -349,6 +366,7 @@ func TestDeviceAuthorizationStartContractAndValidation(t *testing.T) {
 	if got := start.Header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("start Cache-Control = %q, want no-store", got)
 	}
+	v1AssertNoStore(t, start.Header, "start")
 	authorizationID := v1StringField(t, start.JSON, "authorization_id")
 	deviceCode := v1StringField(t, start.JSON, "device_code")
 	userCode := v1StringField(t, start.JSON, "user_code")
@@ -383,6 +401,7 @@ func TestDeviceAuthorizationStartContractAndValidation(t *testing.T) {
 	if status.JSON["state"] != models.DeviceAuthorizationPending {
 		t.Errorf("status state = %v, want pending", status.JSON["state"])
 	}
+	v1AssertNoStore(t, status.Header, "status")
 	if _, leaked := status.JSON["user_id"]; leaked {
 		t.Error("public status leaked user_id")
 	}
@@ -395,6 +414,7 @@ func TestDeviceAuthorizationStartContractAndValidation(t *testing.T) {
 	if lookup.Status != http.StatusOK {
 		t.Fatalf("lookup = %d, want 200; body %s", lookup.Status, lookup.Body)
 	}
+	v1AssertNoStore(t, lookup.Header, "lookup")
 	v1AssertKeys(t, lookup.JSON, []string{
 		"authorization_id", "device_name", "platform", "client_version", "state", "expires_at", "csrf_token",
 	})
@@ -465,6 +485,7 @@ func TestDeviceAuthorizationPendingDeniedExpiredConsumed(t *testing.T) {
 		if pending.Status != http.StatusAccepted {
 			t.Fatalf("pending token exchange = %d, want 202; body %s", pending.Status, pending.Body)
 		}
+		v1AssertNoStore(t, pending.Header, "pending token exchange")
 		v1AssertKeys(t, pending.JSON, []string{"state", "retry_after_seconds", "expires_at"})
 		if pending.JSON["state"] != models.DeviceAuthorizationPending || pending.JSON["retry_after_seconds"] != float64(5) {
 			t.Errorf("pending body = %v", pending.JSON)
@@ -486,6 +507,7 @@ func TestDeviceAuthorizationPendingDeniedExpiredConsumed(t *testing.T) {
 		if decision.Status != http.StatusOK || decision.JSON["state"] != models.DeviceAuthorizationDenied {
 			t.Fatalf("deny = %d %v", decision.Status, decision.JSON)
 		}
+		v1AssertNoStore(t, decision.Header, "deny decision")
 		resp := v1TokenExchange(t, ts.URL, browser(t), v1StringField(t, start.JSON, "device_code"), verifier)
 		v1AssertError(t, resp, http.StatusForbidden, V1ErrorAuthorizationDenied)
 	})
@@ -507,6 +529,7 @@ func TestDeviceAuthorizationPendingDeniedExpiredConsumed(t *testing.T) {
 		if status.Status != http.StatusOK || status.JSON["state"] != models.DeviceAuthorizationExpired {
 			t.Fatalf("expired status = %d %v, want 200 expired", status.Status, status.JSON)
 		}
+		v1AssertNoStore(t, status.Header, "expired status")
 	})
 
 	t.Run("consumed", func(t *testing.T) {
@@ -576,6 +599,7 @@ func TestDeviceTokenRefreshRotationAndCredentialIsolation(t *testing.T) {
 	if list.Status != http.StatusOK {
 		t.Fatalf("device list with access token = %d; body %s", list.Status, list.Body)
 	}
+	v1AssertNoStore(t, list.Header, "device list")
 
 	// Device bearer tokens are not Web sessions.
 	webRoute := v1Call(t, browser(t), http.MethodGet, ts.URL+"/api/auth/me", nil, authHeader)
@@ -609,6 +633,7 @@ func TestDeviceTokenRefreshRotationAndCredentialIsolation(t *testing.T) {
 	if rotated.Status != http.StatusOK {
 		t.Fatalf("refresh = %d; body %s", rotated.Status, rotated.Body)
 	}
+	v1AssertNoStore(t, rotated.Header, "refresh")
 	rotatedAccess := v1StringField(t, rotated.JSON, "access_token")
 	rotatedRefresh := v1StringField(t, rotated.JSON, "refresh_token")
 	if rotatedAccess == accessToken || rotatedRefresh == refreshToken {
@@ -633,6 +658,7 @@ func TestDeviceTokenRefreshRotationAndCredentialIsolation(t *testing.T) {
 	if logout.Status != http.StatusNoContent || len(logout.Body) != 0 {
 		t.Fatalf("logout = %d with %d body bytes, want 204 empty", logout.Status, len(logout.Body))
 	}
+	v1AssertNoStore(t, logout.Header, "logout")
 	afterLogout := v1Call(t, browser(t), http.MethodGet, ts.URL+"/api/v1/devices", nil,
 		map[string]string{"Authorization": "Bearer " + logoutAccess})
 	v1AssertError(t, afterLogout, http.StatusUnauthorized, V1ErrorDeviceRevoked)
@@ -814,6 +840,7 @@ func TestDeviceAuthorizationWebSessionAndCSRF(t *testing.T) {
 	if sameOrigin.Status != http.StatusOK || sameOrigin.JSON["state"] != models.DeviceAuthorizationAuthorized {
 		t.Fatalf("same-origin approve = %d %v", sameOrigin.Status, sameOrigin.JSON)
 	}
+	v1AssertNoStore(t, sameOrigin.Header, "approve decision")
 	if err := srv.Store.DB.QueryRow(`SELECT
 		CASE WHEN csrf_consumed_at IS NULL THEN 0 ELSE 1 END
 		FROM device_authorizations WHERE authorization_id = ?`, authorizationID).Scan(&consumed); err != nil {
@@ -852,6 +879,7 @@ func TestDeviceManagementAndCrossUserIsolation(t *testing.T) {
 	if list.Status != http.StatusOK {
 		t.Fatalf("list = %d; body %s", list.Status, list.Body)
 	}
+	v1AssertNoStore(t, list.Header, "device list")
 	v1AssertKeys(t, list.JSON, []string{"devices"})
 	devices, _ := list.JSON["devices"].([]any)
 	if len(devices) != 2 {
@@ -877,6 +905,7 @@ func TestDeviceManagementAndCrossUserIsolation(t *testing.T) {
 	if revoked.Status != http.StatusOK || revoked.JSON["state"] != "revoked" {
 		t.Fatalf("delete = %d %v", revoked.Status, revoked.JSON)
 	}
+	v1AssertNoStore(t, revoked.Header, "device delete")
 	firstRevokedAt := v1StringField(t, revoked.JSON, "revoked_at")
 	repeated := v1Call(t, browser(t), http.MethodDelete, ts.URL+"/api/v1/devices/"+aliceBDevice, nil, aliceAuth)
 	if repeated.Status != http.StatusOK {
@@ -1033,4 +1062,156 @@ func TestDeviceAuthorizationStartRateLimit(t *testing.T) {
 	if details["retry_after_seconds"] == nil {
 		t.Error("rate-limited response omitted retry_after_seconds")
 	}
+}
+
+func TestDeviceAuthRejectsUnknownAndDuplicateQuery(t *testing.T) {
+	srv, ts := newDeviceAuthServer(t)
+	admin, _ := v1SetupAdmin(t, ts.URL)
+	srv.deviceAuthLookupLimiter = newAttemptLimiter(1000, time.Minute)
+	_, pair := v1IssueDevice(t, ts.URL, admin, "Query validation device")
+	deviceID := v1StringField(t, v1ObjectField(t, pair, "device"), "id")
+	deviceAuth := map[string]string{"Authorization": "Bearer " + v1StringField(t, pair, "access_token")}
+
+	verifier, challenge := v1PKCE(t)
+	start := v1StartAuthorization(t, ts.URL, browser(t), v1StartRequest(challenge, nil))
+	if start.Status != http.StatusCreated {
+		t.Fatalf("start = %d; body %s", start.Status, start.Body)
+	}
+	authorizationID := v1StringField(t, start.JSON, "authorization_id")
+	userCode := v1StringField(t, start.JSON, "user_code")
+
+	type endpointCase struct {
+		name    string
+		method  string
+		path    string
+		body    any
+		headers map[string]string
+		queries []string
+	}
+	cases := []endpointCase{
+		{
+			name: "start", method: http.MethodPost,
+			path: "/api/v1/auth/device/authorizations",
+			body: v1StartRequest(challenge, nil),
+			queries: []string{
+				"unknown=1",
+				"device_name=duplicate",
+				"platform=windows&platform=windows",
+			},
+		},
+		{
+			name: "status", method: http.MethodGet,
+			path: "/api/v1/auth/device/authorizations/" + url.PathEscape(authorizationID),
+			queries: []string{
+				"unknown=1",
+				"state=pending",
+				"state=pending&state=authorized",
+			},
+		},
+		{
+			name: "lookup", method: http.MethodGet,
+			path: "/api/v1/auth/device/authorizations/lookup",
+			queries: []string{
+				"unknown=1&user_code=" + url.QueryEscape(userCode),
+				"user_code=" + url.QueryEscape(userCode) + "&user_code=" + url.QueryEscape(userCode),
+			},
+		},
+		{
+			name: "decision", method: http.MethodPost,
+			path: "/api/v1/auth/device/authorizations/" + url.PathEscape(authorizationID) + "/decision",
+			body: map[string]string{"decision": "approve"},
+			headers: map[string]string{
+				"Origin": ts.URL, "X-CSRF-Token": "csrf_" + strings.Repeat("A", 43),
+			},
+			queries: []string{
+				"unknown=1",
+				"decision=approve",
+				"decision=approve&decision=deny",
+			},
+		},
+		{
+			name: "token", method: http.MethodPost,
+			path: "/api/v1/auth/device/token",
+			body: map[string]string{
+				"device_code": v1StringField(t, start.JSON, "device_code"), "code_verifier": verifier,
+			},
+			queries: []string{
+				"unknown=1",
+				"device_code=duplicate",
+				"device_code=one&device_code=two",
+			},
+		},
+		{
+			name: "refresh", method: http.MethodPost,
+			path: "/api/v1/auth/refresh",
+			body: map[string]string{"refresh_token": v1StringField(t, pair, "refresh_token")},
+			queries: []string{
+				"unknown=1",
+				"refresh_token=duplicate",
+				"refresh_token=one&refresh_token=two",
+			},
+		},
+		{
+			name: "logout", method: http.MethodPost,
+			path: "/api/v1/auth/logout", headers: deviceAuth,
+			queries: []string{
+				"unknown=1",
+				"all=true",
+				"all=true&all=false",
+			},
+		},
+		{
+			name: "device list", method: http.MethodGet,
+			path: "/api/v1/devices", headers: deviceAuth,
+			queries: []string{
+				"unknown=1",
+				"limit=10",
+				"limit=10&limit=20",
+			},
+		},
+		{
+			name: "device delete", method: http.MethodDelete,
+			path: "/api/v1/devices/" + url.PathEscape(deviceID), headers: deviceAuth,
+			queries: []string{
+				"unknown=1",
+				"force=true",
+				"force=true&force=false",
+			},
+		},
+	}
+	for _, endpoint := range cases {
+		for _, rawQuery := range endpoint.queries {
+			label := endpoint.name + " ?" + rawQuery
+			resp := v1Call(t, browser(t), endpoint.method,
+				ts.URL+endpoint.path+"?"+rawQuery, endpoint.body, endpoint.headers)
+			v1AssertInvalidQuery(t, resp, label)
+		}
+	}
+
+	// A single, valid allowed lookup parameter must still reach the handler.
+	validLookup := v1LookupAuthorization(t, ts.URL, admin, userCode, nil)
+	if validLookup.Status != http.StatusOK {
+		t.Fatalf("valid lookup = %d, want 200; body %s", validLookup.Status, validLookup.Body)
+	}
+	v1AssertNoStore(t, validLookup.Header, "valid lookup")
+
+	// Malformed percent escapes are rejected before the missing-parameter error.
+	malformed := v1Call(t, browser(t), http.MethodGet,
+		ts.URL+"/api/v1/auth/device/authorizations/lookup?user_code=%zz", nil, nil)
+	v1AssertInvalidQuery(t, malformed, "malformed lookup query")
+
+	// The token consumed by the rejected query requests must remain usable.
+	csrfToken := v1StringField(t, validLookup.JSON, "csrf_token")
+	approved := v1Decision(t, ts.URL, admin, authorizationID, "approve", map[string]string{
+		"X-CSRF-Token": csrfToken,
+	})
+	if approved.Status != http.StatusOK {
+		t.Fatalf("decision after rejected queries = %d; body %s", approved.Status, approved.Body)
+	}
+	v1AssertNoStore(t, approved.Header, "approve decision")
+	exchanged := v1TokenExchange(t, ts.URL, browser(t), v1StringField(t, start.JSON, "device_code"), verifier)
+	if exchanged.Status != http.StatusOK {
+		t.Fatalf("token after rejected queries = %d; body %s", exchanged.Status, exchanged.Body)
+	}
+	v1AssertNoStore(t, exchanged.Header, "device token")
 }

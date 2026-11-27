@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V1LibraryList",
+  "description": "Visible native-client libraries. Source IDs, paths, providers, and source configuration are never exposed.",
+  "type": "array",
+  "items": {
+    "$ref": "v1-library.schema.json"
+  }
+}
+

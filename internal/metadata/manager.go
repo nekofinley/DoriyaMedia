@@ -16,6 +16,7 @@ import (
 
 	"doriyamedia/internal/config"
 	"doriyamedia/internal/db"
+	"doriyamedia/internal/imaging"
 	"doriyamedia/internal/models"
 	"doriyamedia/internal/source"
 )
@@ -1276,6 +1277,16 @@ func normTitle(s string) string {
 
 // ---------- images ----------
 
+const maxArtworkImageBytes = 20 << 20
+
+func readArtworkImage(r io.Reader) ([]byte, bool) {
+	data, err := io.ReadAll(io.LimitReader(r, maxArtworkImageBytes+1))
+	if err != nil || len(data) < 100 || len(data) > maxArtworkImageBytes {
+		return nil, false
+	}
+	return data, true
+}
+
 func (m *Manager) saveTMDBImage(ctx context.Context, itemID int64, kind string, tmdbID int, path, size string) string {
 	t := m.tmdb()
 	data, err := t.DownloadImage(ctx, path, size)
@@ -1299,8 +1310,8 @@ func (m *Manager) saveURLImage(ctx context.Context, u string, itemID int64, kind
 	if resp.StatusCode != 200 {
 		return ""
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
-	if err != nil || len(data) < 100 {
+	data, ok := readArtworkImage(resp.Body)
+	if !ok {
 		return ""
 	}
 	return m.writeImage(itemID, kind, 0, u, data)
@@ -1312,8 +1323,8 @@ func (m *Manager) saveRawImage(ctx context.Context, drv source.Driver, p string,
 		return ""
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, 20<<20))
-	if err != nil || len(data) < 100 {
+	data, ok := readArtworkImage(rc)
+	if !ok {
 		return ""
 	}
 	return m.writeImage(itemID, kind, 0, p, data)
@@ -1328,14 +1339,11 @@ func (m *Manager) writeImage(itemID int64, kind string, tmdbID int, srcPath stri
 	if tmdbID > 0 {
 		name = fmt.Sprintf("tmdb_%d_%s", tmdbID, kind)
 	}
-	switch {
-	case strings.Contains(strings.ToLower(srcPath), ".png"):
-		name += ".png"
-	case strings.Contains(strings.ToLower(srcPath), ".webp"):
-		name += ".webp"
-	default:
-		name += ".jpg"
+	ext := imaging.ArtworkExtension(data)
+	if ext == "" {
+		return ""
 	}
+	name += ext
 	full := filepath.Join(dir, name)
 	if err := os.WriteFile(full, data, 0o644); err != nil {
 		return ""

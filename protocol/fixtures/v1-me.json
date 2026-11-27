@@ -1,0 +1,7 @@
+{
+  "user": {
+    "id": 42,
+    "name": "example-user",
+    "role": "user"
+  }
+}
