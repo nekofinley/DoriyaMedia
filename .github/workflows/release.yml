@@ -1,21 +1,31 @@
 name: Release
 
-# 打 tag（v*）自动构建并发布；也可以在 Actions 页面手动触发。
-# 手动触发时留空 tag 表示只构建、不发布。
+# 三个产物用不同标签前缀，互不覆盖：
+#   v*          服务端（现有构建步骤保持不变）
+#   windows-v*  Windows 客户端
+#   android-v*  Android 客户端
 #
+# 手动触发时留空 tag 表示只构建、不发布。
 # 注意：这里用的 action 都跑在 Node 24 上，要求 runner >= v2.327.1。
-# GitHub 托管的 ubuntu-latest 已满足；自建 runner 需要先升级。
 
 on:
   push:
     tags:
       - 'v*'
+      - 'windows-v*'
+      - 'android-v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag（例如 v0.1.0）。留空则只构建产物、不创建 Release'
+        description: '要发布的 tag（v0.1.0 / windows-v0.1.0 / android-v0.1.0）。留空则只构建产物、不创建 Release'
         required: false
         type: string
+      kind:
+        description: '留空 tag 时构建哪个产物'
+        required: false
+        type: choice
+        default: server
+        options: [server, windows, android]
 
 permissions:
   contents: write
@@ -26,6 +36,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      kind: ${{ steps.resolve.outputs.kind }}
+      version: ${{ steps.resolve.outputs.version }}
       publish: ${{ steps.resolve.outputs.publish }}
       target: ${{ steps.resolve.outputs.target }}
     steps:
@@ -34,6 +46,7 @@ jobs:
         shell: bash
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_KIND: ${{ github.event.inputs.kind }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
@@ -42,6 +55,7 @@ jobs:
           tag=""
           publish="false"
           target=""
+          kind=""
 
           if [ "$REF_TYPE" = "tag" ]; then
             tag="$REF_NAME"
@@ -52,21 +66,38 @@ jobs:
             target="$SHA"
           fi
 
-          if [ -n "$tag" ]; then
-            echo "版本: $tag（发布=$publish）"
-          else
-            echo "未指定版本，仅构建产物，不发布 Release"
-          fi
+          case "$tag" in
+            windows-v*) kind="windows" ;;
+            android-v*) kind="android" ;;
+            v*)         kind="server" ;;
+            "")
+              kind="${INPUT_KIND:-server}"
+              ;;
+            *)
+              echo "无法识别的 tag: $tag（应为 v* / windows-v* / android-v*）" >&2
+              exit 1
+              ;;
+          esac
+
+          version="$tag"
+          version="${version#windows-v}"
+          version="${version#android-v}"
+          version="${version#v}"
 
           {
             echo "tag=$tag"
+            echo "kind=$kind"
+            echo "version=$version"
             echo "publish=$publish"
             echo "target=$target"
           } >> "$GITHUB_OUTPUT"
 
+          echo "kind=$kind version=$version publish=$publish" >&2
+
   build:
     name: 构建 ${{ matrix.name }}
     needs: prepare
+    if: needs.prepare.outputs.kind == 'server'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -89,12 +120,12 @@ jobs:
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: 9.5.0
 
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 22.4.1
           cache: pnpm
           cache-dependency-path: webui/pnpm-lock.yaml
 
@@ -157,35 +188,249 @@ jobs:
 
           ls -lh dist/
 
+      - name: Download syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOM (CycloneDX)
+        shell: bash
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          syft "dir:dist" -o "cyclonedx-json=dist/sbom-${NAME}.cdx.json"
+          ls -lh "dist/sbom-${NAME}.cdx.json"
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
+  windows:
+    name: Windows 客户端
+    needs: prepare
+    if: needs.prepare.outputs.kind == 'windows'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      HAS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 != '' }}
+      HAS_SIGNING_PIN: ${{ secrets.WINDOWS_SIGNING_SHA256 != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.5.0
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.4.1
+          cache: pnpm
+          cache-dependency-path: |
+            webui/pnpm-lock.yaml
+            clients/windows/pnpm-lock.yaml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/windows/src-tauri
+
+      - name: Install dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --dir webui install --frozen-lockfile
+          pnpm --dir clients/windows install --frozen-lockfile
+
+      - name: Check version consistency
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/check-release-version.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Platform windows
+
+      - name: Build (release bundle)
+        run: pnpm --dir clients/windows tauri build
+
+      - name: Sign installer
+        if: ${{ env.HAS_SIGNING_PFX == 'true' }}
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_SHA256: ${{ secrets.WINDOWS_SIGNING_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem clients/windows/src-tauri/target/release/bundle/nsis/*.exe |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) { throw '没有找到安装包' }
+          ./clients/windows/scripts/sign-release.ps1 -Path $installer.FullName `
+            -PfxBase64 $env:WINDOWS_SIGNING_PFX_BASE64 `
+            -PfxPassword $env:WINDOWS_SIGNING_PFX_PASSWORD `
+            -ExpectedSignerSha256 $env:WINDOWS_SIGNING_SHA256
+
+      - name: Verify Authenticode signature
+        if: ${{ env.HAS_SIGNING_PFX == 'true' && env.HAS_SIGNING_PIN == 'true' }}
+        env:
+          WINDOWS_SIGNING_SHA256: ${{ secrets.WINDOWS_SIGNING_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem clients/windows/src-tauri/target/release/bundle/nsis/*.exe |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          ./clients/windows/scripts/verify-release.ps1 -Path $installer.FullName `
+            -ExpectedSignerSha256 $env:WINDOWS_SIGNING_SHA256
+
+      - name: Stage artifacts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item clients/windows/src-tauri/target/release/bundle/nsis/*.exe dist/
+          Copy-Item clients/windows/src-tauri/target/release/doriyamedia-windows.exe dist/
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Download syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          syft "dir:dist" -o "cyclonedx-json=dist/sbom-windows.cdx.json"
+          Get-ChildItem dist/sbom-windows.cdx.json | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android 客户端
+    needs: prepare
+    if: needs.prepare.outputs.kind == 'android'
+    runs-on: ubuntu-latest
+    env:
+      HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platforms
+        run: |
+          set -euo pipefail
+          # yes 会被 sdkmanager 提前关闭，pipefail 下会变成 141，所以要显式容忍
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Check version consistency
+        run: pwsh ./scripts/check-release-version.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Platform android
+
+      - name: Assemble release
+        working-directory: clients/android
+        env:
+          # clients/android/app/build.gradle.kts 直接读这组环境变量，
+          # 不走 -P 参数，避免口令出现在命令行和 Gradle 错误日志里。
+          DORIYA_RELEASE_STORE_FILE: ${{ runner.temp }}/doriya-release.jks
+          DORIYA_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DORIYA_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DORIYA_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          if [ "$HAS_ANDROID_KEYSTORE" = "true" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$DORIYA_RELEASE_STORE_FILE"
+          else
+            echo "未配置 Android 签名 secrets，产出未签名 APK/AAB"
+          fi
+          ./gradlew --no-daemon :app:bundleRelease :app:assembleRelease
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp clients/android/app/build/outputs/apk/release/*.apk dist/ || true
+          cp clients/android/app/build/outputs/bundle/release/*.aab dist/ || true
+          cp clients/android/app/build/outputs/mapping/release/mapping.txt dist/ || true
+          ls -lh dist
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${{ runner.temp }}/doriya-release.jks" || true
+
+      - name: Download syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          set -euo pipefail
+          syft "dir:dist" -o "cyclonedx-json=dist/sbom-android.cdx.json"
+          ls -lh dist/sbom-android.cdx.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: 发布 Release
-    needs: [prepare, build]
-    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, build, windows, android]
+    if: always() && needs.prepare.outputs.publish == 'true' && !cancelled()
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.prepare.outputs.tag }}
       TARGET: ${{ needs.prepare.outputs.target }}
+      KIND: ${{ needs.prepare.outputs.kind }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
+      - name: Fail on missing artifacts
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "没有可发布的产物（$KIND 构建可能失败）" >&2
+            exit 1
+          fi
+          ls -lh dist
+
       - name: Generate checksums
         run: |
           set -euo pipefail
           cd dist
           # 用裸文件名，避免 sha256sum 输出 "./" 前缀
-          for f in ./*.tar.gz ./*.zip; do
-            [ -e "$f" ] || continue
+          for f in ./*; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              ./SHA256SUMS) continue ;;
+            esac
             sha256sum "${f#./}"
           done > SHA256SUMS
           cat SHA256SUMS

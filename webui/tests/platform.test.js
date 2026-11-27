@@ -63,6 +63,118 @@ describe('platform selection', () => {
   })
 })
 
+describe('Tauri update and diagnostics bridge', () => {
+  it('normalizes update state and never forwards URL-like extras', async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      configured: true,
+      currentVersion: '0.1.0',
+      channel: 'stable',
+      availableVersion: '0.2.0',
+      kind: 'upgrade',
+      size: 1024,
+      staged: false,
+      stagedSha256Prefix: null,
+      lastCheckedAt: 1234,
+      installerUrl: 'https://updates.example.test/secret?token=canary',
+      manifestUrl: 'https://updates.example.test/latest.json?token=canary',
+    })
+    const tauri = createPlatform('tauri', { invoke })
+
+    const status = await tauri.system.updateStatus()
+    expect(status).toEqual({
+      configured: true,
+      currentVersion: '0.1.0',
+      channel: 'stable',
+      availableVersion: '0.2.0',
+      kind: 'upgrade',
+      size: 1024,
+      staged: false,
+      stagedSha256Prefix: null,
+      lastCheckedAt: 1234,
+    })
+    expect(JSON.stringify(status)).not.toContain('http')
+    expect(JSON.stringify(status)).not.toContain('canary')
+    expect(invoke).toHaveBeenLastCalledWith(TAURI_COMMANDS.UPDATE_STATUS, {})
+  })
+
+  it('reports bounded download progress and always unsubscribes', async () => {
+    const unlisten = vi.fn()
+    const listen = vi.fn(async (_event, handler) => {
+      handler({ payload: { downloaded: 5, total: 10 } })
+      handler({ payload: { downloaded: 20, total: 10 } })
+      handler({ payload: { downloaded: -1, total: 10 } })
+      return unlisten
+    })
+    const invoke = vi.fn().mockResolvedValue({
+      configured: true,
+      currentVersion: '0.1.0',
+      channel: 'stable',
+      availableVersion: '0.2.0',
+      kind: 'upgrade',
+      size: 10,
+      staged: true,
+      stagedSha256Prefix: 'abcdef123456',
+      lastCheckedAt: 1234,
+    })
+    const tauri = createPlatform('tauri', { invoke, listen })
+    const events = []
+
+    const status = await tauri.system.downloadUpdate((progress) => events.push(progress))
+    expect(listen).toHaveBeenCalledWith('w4-update-progress', expect.any(Function))
+    expect(events).toEqual([{ downloaded: 5, total: 10 }])
+    expect(unlisten).toHaveBeenCalledTimes(1)
+    expect(status.staged).toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith(TAURI_COMMANDS.UPDATE_DOWNLOAD, {})
+  })
+
+  it('requires explicit confirmation and validates diagnostics metadata', async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+    const tauri = createPlatform('tauri', { invoke })
+
+    await expect(tauri.system.installUpdate(false)).rejects.toThrow(/confirmation/)
+    expect(invoke).not.toHaveBeenCalled()
+    await tauri.system.installUpdate(true)
+    expect(invoke).toHaveBeenLastCalledWith(TAURI_COMMANDS.UPDATE_INSTALL, { confirmed: true })
+
+    invoke.mockReset()
+    invoke.mockResolvedValue({
+      fileName: 'diagnostics-123-abcd.json',
+      bytes: 4096,
+      sha256: 'b'.repeat(64),
+      path: 'C:\\Users\\secret\\diagnostics.json',
+    })
+    await expect(tauri.system.exportDiagnostics()).resolves.toEqual({
+      fileName: 'diagnostics-123-abcd.json',
+      bytes: 4096,
+      sha256: 'b'.repeat(64),
+    })
+
+    invoke.mockResolvedValue({
+      fileName: '..\\secret.json',
+      bytes: 4096,
+      sha256: 'b'.repeat(64),
+    })
+    await expect(tauri.system.exportDiagnostics()).rejects.toThrow(/invalid result/)
+  })
+
+  it('fails closed for update APIs on the Web adapter', async () => {
+    const web = createPlatform('web')
+    for (const operation of [
+      'updateStatus',
+      'checkForUpdates',
+      'downloadUpdate',
+      'installUpdate',
+      'exportDiagnostics',
+    ]) {
+      await expect(web.system[operation]()).rejects.toMatchObject({
+        code: 'platform_bridge_unavailable',
+      })
+    }
+  })
+})
+
 describe('web platform adapter', () => {
   it('keeps cookie credentials and the existing JSON request shape', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({ ok: true }))

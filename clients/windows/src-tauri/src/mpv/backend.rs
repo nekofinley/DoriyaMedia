@@ -54,6 +54,7 @@ impl SubtitleState {
 pub struct MpvBackendConfig {
     executable: PathBuf,
     sha256: String,
+    signer_sha256: Option<String>,
     allow_loopback_http: bool,
     surface_host: Arc<dyn SurfaceHost>,
 }
@@ -64,25 +65,50 @@ impl std::fmt::Debug for MpvBackendConfig {
             .debug_struct("MpvBackendConfig")
             .field("executable", &self.executable)
             .field("sha256", &"<redacted>")
+            .field(
+                "signer_sha256",
+                &self.signer_sha256.as_ref().map(|_| "<redacted>"),
+            )
             .field("allow_loopback_http", &self.allow_loopback_http)
             .finish_non_exhaustive()
     }
 }
 
 impl MpvBackendConfig {
+    #[cfg(test)]
     pub fn new(
         executable: impl Into<PathBuf>,
         sha256: impl Into<String>,
         allow_loopback_http: bool,
         surface_host: Arc<dyn SurfaceHost>,
     ) -> Result<Self, BackendError> {
+        Self::new_with_signer(executable, sha256, None, allow_loopback_http, surface_host)
+    }
+
+    pub fn new_with_signer(
+        executable: impl Into<PathBuf>,
+        sha256: impl Into<String>,
+        signer_sha256: Option<String>,
+        allow_loopback_http: bool,
+        surface_host: Arc<dyn SurfaceHost>,
+    ) -> Result<Self, BackendError> {
+        if let Some(signer) = signer_sha256.as_deref() {
+            if !valid_sha256(signer) {
+                return Err(BackendError::Rejected);
+            }
+        }
         Ok(Self {
             executable: executable.into(),
             sha256: sha256.into(),
+            signer_sha256,
             allow_loopback_http,
             surface_host,
         })
     }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 struct BackendState {
@@ -264,9 +290,10 @@ impl PlayerBackend for MpvBackend {
         } else {
             MediaPolicy::strict()
         };
-        let launch = match MpvLaunchConfig::new(
+        let launch = match MpvLaunchConfig::new_with_signer(
             self.config.executable.clone(),
             &self.config.sha256,
+            self.config.signer_sha256.as_deref(),
             surface.hwnd(),
         ) {
             Ok(launch) => launch,

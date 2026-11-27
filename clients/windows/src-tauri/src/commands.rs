@@ -1,3 +1,4 @@
+use tauri::Emitter;
 use tauri::State;
 
 use crate::diagnostics::DiagnosticsExport;
@@ -9,6 +10,7 @@ use crate::models::{
     V1ItemsResponse, V1Library, V1ProgressWriteResponse,
 };
 use crate::player::system_integration::SystemIntegration;
+use crate::updater::{UpdateError, UpdateService, UpdateStatus};
 
 #[tauri::command]
 pub async fn w1_bootstrap(manager: State<'_, ClientManager>) -> ClientResult<BootstrapView> {
@@ -208,4 +210,37 @@ pub async fn w2_player_fullscreen(
 #[tauri::command]
 pub async fn w4_export_diagnostics() -> ClientResult<DiagnosticsExport> {
     crate::diagnostics::export_default()
+}
+
+fn update_error(error: UpdateError) -> crate::error::ClientError {
+    crate::error::ClientError::new(error.code, error.message)
+}
+
+#[tauri::command]
+pub fn w4_update_status(updates: State<'_, UpdateService>) -> UpdateStatus {
+    updates.status()
+}
+
+#[tauri::command]
+pub async fn w4_update_check(updates: State<'_, UpdateService>) -> ClientResult<UpdateStatus> {
+    updates.check().await.map_err(update_error)
+}
+
+#[tauri::command]
+pub async fn w4_update_download(
+    app: tauri::AppHandle,
+    updates: State<'_, UpdateService>,
+) -> ClientResult<UpdateStatus> {
+    let handle = app.clone();
+    updates
+        .download(&move |progress| {
+            let _ = handle.emit("w4-update-progress", progress);
+        })
+        .await
+        .map_err(update_error)
+}
+
+#[tauri::command]
+pub fn w4_update_install(updates: State<'_, UpdateService>, confirmed: bool) -> ClientResult<()> {
+    updates.install(confirmed).map_err(update_error)
 }

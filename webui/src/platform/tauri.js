@@ -1,7 +1,9 @@
 import {
   ApiError,
   isTerminalSessionError,
+  normalizeDiagnosticsExport,
   normalizePlaybackView,
+  normalizeUpdateStatus,
   PLATFORM_KIND,
   PlatformUnavailableError,
 } from './contract.js'
@@ -30,7 +32,14 @@ export const TAURI_COMMANDS = Object.freeze({
   PLAYER_STOP: 'w2_player_stop',
   PLAYER_SURFACE: 'w2_player_surface',
   PLAYER_FULLSCREEN: 'w2_player_fullscreen',
+  UPDATE_STATUS: 'w4_update_status',
+  UPDATE_CHECK: 'w4_update_check',
+  UPDATE_DOWNLOAD: 'w4_update_download',
+  UPDATE_INSTALL: 'w4_update_install',
+  DIAGNOSTICS_EXPORT: 'w4_export_diagnostics',
 })
+
+const UPDATE_PROGRESS_EVENT = 'w4-update-progress'
 
 const ITEM_TYPES = new Set(['movie', 'show', 'season', 'episode'])
 const ITEM_SORTS = new Set(['added', 'name', 'year', 'rating'])
@@ -384,8 +393,9 @@ function confirmLogoutResult(result) {
  * The WebView can only call the fixed command allowlist below. Tokens, HTTP
  * headers, server URLs, and arbitrary request bodies never cross this layer.
  */
-export function createTauriPlatform({ invoke = null } = {}) {
+export function createTauriPlatform({ invoke = null, listen = null } = {}) {
   let invokeImpl = invoke
+  let listenImpl = listen
   let bootstrapState = null
   let hasBootstrapped = false
   let artworkNamespace = ''
@@ -403,6 +413,21 @@ export function createTauriPlatform({ invoke = null } = {}) {
       }
     } catch {
       // Not running inside a Tauri WebView, or the bridge is unavailable.
+    }
+    return null
+  }
+
+  async function ensureListen() {
+    if (typeof listenImpl === 'function') return listenImpl
+    if (!globalThis.__TAURI_INTERNALS__) return null
+    try {
+      const api = await import('@tauri-apps/api/event')
+      if (typeof api.listen === 'function') {
+        listenImpl = api.listen
+        return listenImpl
+      }
+    } catch {
+      // The event bridge is optional; download still works without progress.
     }
     return null
   }
@@ -594,6 +619,68 @@ export function createTauriPlatform({ invoke = null } = {}) {
       },
     },
     system: {
+      async updateStatus() {
+        return normalizeUpdateStatus(await call(
+          TAURI_COMMANDS.UPDATE_STATUS,
+          {},
+          'system.updateStatus',
+        ))
+      },
+      async checkForUpdates() {
+        return normalizeUpdateStatus(await call(
+          TAURI_COMMANDS.UPDATE_CHECK,
+          {},
+          'system.checkForUpdates',
+        ))
+      },
+      async downloadUpdate(onProgress = null) {
+        let unlisten = null
+        if (typeof onProgress === 'function') {
+          const listenFn = await ensureListen()
+          if (listenFn) {
+            unlisten = await listenFn(UPDATE_PROGRESS_EVENT, (event) => {
+              const downloaded = Number(event?.payload?.downloaded)
+              const total = Number(event?.payload?.total)
+              if (
+                Number.isSafeInteger(downloaded)
+                && Number.isSafeInteger(total)
+                && total > 0
+                && total <= 512 * 1024 * 1024
+                && downloaded >= 0
+                && downloaded <= total
+              ) {
+                onProgress({ downloaded, total })
+              }
+            })
+          }
+        }
+        try {
+          return normalizeUpdateStatus(await call(
+            TAURI_COMMANDS.UPDATE_DOWNLOAD,
+            {},
+            'system.downloadUpdate',
+          ))
+        } finally {
+          if (typeof unlisten === 'function') unlisten()
+        }
+      },
+      async installUpdate(confirmed) {
+        if (confirmed !== true) {
+          throw new TypeError('installUpdate requires explicit confirmation')
+        }
+        return call(
+          TAURI_COMMANDS.UPDATE_INSTALL,
+          { confirmed: true },
+          'system.installUpdate',
+        )
+      },
+      async exportDiagnostics() {
+        return normalizeDiagnosticsExport(await call(
+          TAURI_COMMANDS.DIAGNOSTICS_EXPORT,
+          {},
+          'system.exportDiagnostics',
+        ))
+      },
       async session() {
         const cached = bootstrapState?.session
         if (NON_AUTHENTICATED_SESSION_STATES.has(cached?.state)) return cached

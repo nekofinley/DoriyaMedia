@@ -42,6 +42,7 @@ fun SettingsScreen(
   onLogout: suspend () -> Unit,
   onReauth: () -> Unit,
   onChangeServer: () -> Unit = {},
+  onExportDiagnostics: () -> Unit = {},
   onBack: () -> Unit,
 ) {
   val model: SettingsViewModel = viewModel {
@@ -120,6 +121,19 @@ fun SettingsScreen(
             onRevoke = { devicesModel.revoke(device.id) },
           )
         }
+      }
+      item {
+        Text(
+          "导出脱敏诊断",
+          style = MaterialTheme.typography.titleMedium,
+          color = Palette.Text1,
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+            .background(Palette.Bg1)
+            .clickable(onClick = onExportDiagnostics)
+            .padding(16.dp),
+        )
       }
       item {
         Text(

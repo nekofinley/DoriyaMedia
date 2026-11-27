@@ -79,6 +79,9 @@ pub enum MpvError {
     InvalidIdentity,
     ExecutableMissing,
     IdentityMismatch,
+    SignerMissing,
+    SignerInvalid,
+    SignerMismatch,
     StartFailed,
     StartTimeout,
     IpcTimeout,
@@ -101,6 +104,9 @@ impl MpvError {
             Self::InvalidIdentity => "mpv_identity_invalid",
             Self::ExecutableMissing => "mpv_executable_missing",
             Self::IdentityMismatch => "mpv_identity_mismatch",
+            Self::SignerMissing => "mpv_signer_missing",
+            Self::SignerInvalid => "mpv_signer_invalid",
+            Self::SignerMismatch => "mpv_signer_mismatch",
             Self::StartFailed => "mpv_start_failed",
             Self::StartTimeout => "mpv_start_timeout",
             Self::IpcTimeout => "mpv_ipc_timeout",
@@ -142,13 +148,24 @@ impl From<PipeError> for MpvError {
 pub struct MpvLaunchConfig {
     executable: PathBuf,
     expected_sha256: [u8; 32],
+    signer_sha256: Option<[u8; 32]>,
     video_target: isize,
 }
 
 impl MpvLaunchConfig {
+    #[cfg(test)]
     pub fn new(
         executable: impl Into<PathBuf>,
         expected_sha256: &str,
+        video_target: isize,
+    ) -> Result<Self, MpvError> {
+        Self::new_with_signer(executable, expected_sha256, None, video_target)
+    }
+
+    pub fn new_with_signer(
+        executable: impl Into<PathBuf>,
+        expected_sha256: &str,
+        signer_sha256: Option<&str>,
         video_target: isize,
     ) -> Result<Self, MpvError> {
         let executable = executable.into();
@@ -156,12 +173,16 @@ impl MpvLaunchConfig {
             return Err(MpvError::InvalidExecutablePath);
         }
         let expected_sha256 = parse_sha256(expected_sha256).ok_or(MpvError::InvalidIdentity)?;
+        let signer_sha256 = signer_sha256
+            .map(|value| parse_sha256(value).ok_or(MpvError::InvalidIdentity))
+            .transpose()?;
         if video_target == 0 {
             return Err(MpvError::InvalidCommand);
         }
         Ok(Self {
             executable,
             expected_sha256,
+            signer_sha256,
             video_target,
         })
     }
@@ -310,8 +331,12 @@ impl MpvRuntime {
         let startup_deadline = Instant::now()
             .checked_add(timeouts.startup)
             .ok_or(MpvError::Internal)?;
-        let executable =
-            verify_mpv_executable(&config.executable, config.expected_sha256, startup_deadline)?;
+        let executable = verify_mpv_executable(
+            &config.executable,
+            config.expected_sha256,
+            config.signer_sha256,
+            startup_deadline,
+        )?;
         if Instant::now() >= startup_deadline {
             return Err(MpvError::StartTimeout);
         }
@@ -696,6 +721,7 @@ struct VerifiedMpvExecutable {
 fn verify_mpv_executable(
     configured_path: &Path,
     expected: [u8; 32],
+    signer_pin: Option<[u8; 32]>,
     deadline: Instant,
 ) -> Result<VerifiedMpvExecutable, MpvError> {
     if !configured_path.is_absolute() {
@@ -712,6 +738,21 @@ fn verify_mpv_executable(
         .map_err(|_| MpvError::ExecutableMissing)?;
     if sha256_file_until(&mut verification_handle, deadline)? != expected {
         return Err(MpvError::IdentityMismatch);
+    }
+    if let Some(pin) = signer_pin {
+        let thumbprint =
+            super::authenticode::verify_embedded_signature(&path, &verification_handle).map_err(
+                |error| match error {
+                    super::authenticode::SignatureError::Missing => MpvError::SignerMissing,
+                    super::authenticode::SignatureError::NoSigner
+                    | super::authenticode::SignatureError::Thumbprint => MpvError::SignerInvalid,
+                    super::authenticode::SignatureError::Invalid
+                    | super::authenticode::SignatureError::Untrusted => MpvError::SignerInvalid,
+                },
+            )?;
+        if thumbprint != pin {
+            return Err(MpvError::SignerMismatch);
+        }
     }
     Ok(VerifiedMpvExecutable {
         path,
@@ -1518,15 +1559,31 @@ pub(crate) mod tests {
         let pinned = verify_mpv_executable(
             &path,
             parse_sha256(ZERO_HASH).expect("zero hash"),
+            None,
             Instant::now() + Duration::from_secs(5),
         );
         assert_eq!(pinned.err(), Some(MpvError::IdentityMismatch));
         let verified =
-            verify_mpv_executable(&path, actual, Instant::now() + Duration::from_secs(5))
+            verify_mpv_executable(&path, actual, None, Instant::now() + Duration::from_secs(5))
                 .expect("matching file digest");
         assert_eq!(
             verified.path,
             fs::canonicalize(&path).expect("canonical path")
+        );
+
+        let mismatched = verify_mpv_executable(
+            &path,
+            actual,
+            Some(parse_sha256(ZERO_HASH).expect("zero hash")),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(
+            mismatched.err(),
+            Some(if cfg!(windows) {
+                MpvError::SignerMissing
+            } else {
+                MpvError::SignerMismatch
+            })
         );
     }
 

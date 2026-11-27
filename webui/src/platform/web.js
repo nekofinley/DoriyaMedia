@@ -129,6 +129,23 @@ export function createWebPlatform({ fetchImpl = null } = {}) {
       logout,
       clearSessionCache() {},
     },
+    system: {
+      async updateStatus() {
+        throw new PlatformUnavailableError(PLATFORM_KIND.WEB, 'system.updateStatus')
+      },
+      async checkForUpdates() {
+        throw new PlatformUnavailableError(PLATFORM_KIND.WEB, 'system.checkForUpdates')
+      },
+      async downloadUpdate() {
+        throw new PlatformUnavailableError(PLATFORM_KIND.WEB, 'system.downloadUpdate')
+      },
+      async installUpdate() {
+        throw new PlatformUnavailableError(PLATFORM_KIND.WEB, 'system.installUpdate')
+      },
+      async exportDiagnostics() {
+        throw new PlatformUnavailableError(PLATFORM_KIND.WEB, 'system.exportDiagnostics')
+      },
+    },
     navigation: {
       replace(path) {
         globalThis.location.assign(path)

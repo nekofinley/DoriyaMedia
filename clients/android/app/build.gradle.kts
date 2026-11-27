@@ -3,6 +3,36 @@ plugins {
   alias(libs.plugins.compose.compiler)
 }
 
+val clientVersionCode = rootProject.extra["doriyaClientVersionCode"] as Int
+val clientVersionName = rootProject.extra["doriyaClientVersionName"] as String
+
+fun releaseProperty(gradleName: String, envName: String): String? =
+  providers.gradleProperty(gradleName).orNull?.takeIf { it.isNotBlank() }
+    ?: System.getenv(envName)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = releaseProperty("doriyaReleaseStoreFile", "DORIYA_RELEASE_STORE_FILE")
+val releaseStorePassword =
+  releaseProperty("doriyaReleaseStorePassword", "DORIYA_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = releaseProperty("doriyaReleaseKeyAlias", "DORIYA_RELEASE_KEY_ALIAS")
+val releaseKeyPassword =
+  releaseProperty("doriyaReleaseKeyPassword", "DORIYA_RELEASE_KEY_PASSWORD")
+val releaseStore = releaseStoreFile?.let(::file)
+val releaseSigningConfigured =
+  releaseStore != null &&
+    releaseStore.isFile &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
+if (!releaseSigningConfigured) {
+  logger.warn(
+    "[android] Release signing is not configured. app-release.apk and " +
+      "app-release.aab will be UNSIGNED. Set doriyaReleaseStoreFile/" +
+      "doriyaReleaseStorePassword/doriyaReleaseKeyAlias/doriyaReleaseKeyPassword " +
+      "or the matching DORIYA_RELEASE_* environment variables.",
+  )
+}
+
 android {
   namespace = "com.doriyamedia.app"
   compileSdk = 37
@@ -10,13 +40,23 @@ android {
     applicationId = "com.doriyamedia.app"
     minSdk = 28
     targetSdk = 37
-    versionCode = 1
-    versionName = "0.1.0"
-    buildConfigField("String", "CLIENT_VERSION", "\"0.1.0\"")
+    versionCode = clientVersionCode
+    versionName = clientVersionName
+    buildConfigField("String", "CLIENT_VERSION", "\"$clientVersionName\"")
   }
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  signingConfigs {
+    if (releaseSigningConfigured) {
+      create("release") {
+        storeFile = releaseStore
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+      }
+    }
   }
   buildTypes {
     debug {
@@ -24,8 +64,10 @@ android {
       versionNameSuffix = "-debug"
     }
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfig = signingConfigs.findByName("release")
     }
   }
   compileOptions {
@@ -43,6 +85,13 @@ android {
   }
   testOptions {
     unitTests.isReturnDefaultValues = true
+  }
+}
+
+androidComponents {
+  beforeVariants(selector().withBuildType("release")) { variant ->
+    (variant as com.android.build.api.variant.HasUnitTestBuilder)
+      .enableUnitTest = true
   }
 }
 

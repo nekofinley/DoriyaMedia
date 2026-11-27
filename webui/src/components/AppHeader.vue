@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import AppIcon from './AppIcon.vue'
 import SearchOverlay from './SearchOverlay.vue'
 import AccountDialog from './AccountDialog.vue'
+import AppSettingsDialog from './AppSettingsDialog.vue'
 import { api } from '../api.js'
 import { logout as signOut } from '../auth.js'
 import { platform } from '../platform/index.js'
@@ -22,6 +23,7 @@ const menuOpen = ref(false)
 const browseOpen = ref(false)
 const searching = ref(false)
 const acctOpen = ref(false)
+const settingsOpen = ref(false)
 const nativeShell = computed(() => platform.kind !== 'web')
 
 const isAdmin = computed(() => props.me?.role === 'admin')
@@ -158,7 +160,10 @@ defineExpose({ openSearch: () => { searching.value = true } })
                 <div class="tiny">{{ isAdmin ? '管理员' : '用户' }}</div>
               </div>
             </div>
-            <button v-if="!nativeShell" class="dd-item" @click="menuOpen = false; acctOpen = true">
+            <button v-if="nativeShell" class="dd-item" @click="menuOpen = false; settingsOpen = true">
+              <AppIcon name="settings" :size="16" /><span class="dd-name">应用设置</span>
+            </button>
+            <button v-else class="dd-item" @click="menuOpen = false; acctOpen = true">
               <AppIcon name="user" :size="16" /><span class="dd-name">账号设置</span>
             </button>
             <router-link v-if="!nativeShell" to="/bangumi" class="dd-item">
@@ -184,6 +189,7 @@ defineExpose({ openSearch: () => { searching.value = true } })
 
   <SearchOverlay v-if="!nativeShell" v-model:open="searching" :libraries="libraries" />
   <AccountDialog v-if="!nativeShell" v-model:open="acctOpen" />
+  <AppSettingsDialog v-if="nativeShell" v-model:open="settingsOpen" />
 
   <nav class="tabbar">
     <router-link

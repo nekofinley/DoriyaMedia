@@ -2,6 +2,9 @@ package com.doriyamedia.feature.player
 
 import android.app.Application
 import android.app.PendingIntent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Process
 import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -86,6 +89,17 @@ class PlayerViewModel(
             PlaybackTransportKind.DIRECT_DASH in admittedTransports,
         ),
     )
+  private val connectivityManager: ConnectivityManager? =
+    application.getSystemService(ConnectivityManager::class.java)
+  private val networkGate =
+    NetworkChangeGate(connectivityManager?.activeNetwork != null)
+  private val networkCallback =
+    object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        if (!networkGate.consumeAvailable()) return
+        viewModelScope.launch { recoverAfterNetworkChange() }
+      }
+    }
   private val trackSelector = DefaultTrackSelector(application)
   private val trackTools: PlaybackTrackSelector
   private val listener: Player.Listener
@@ -137,6 +151,9 @@ class PlayerViewModel(
         mediaSession = attachMediaSession(exo)
       }
     trackTools = PlaybackTrackSelector(player, trackSelector)
+    runCatching {
+      connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+    }
     startTicker()
     load()
   }
@@ -247,6 +264,9 @@ class PlayerViewModel(
     closed = true
     tickerJob?.cancel()
     recoveryJob?.cancel()
+    runCatching {
+      connectivityManager?.unregisterNetworkCallback(networkCallback)
+    }
     captureAndPersist(force = true)
     progressWrites.close()
     player.removeListener(listener)
@@ -481,6 +501,108 @@ class PlayerViewModel(
     }
   }
 
+  private suspend fun recoverAfterNetworkChange() {
+    if (closed || recovering) return
+    val previous = current ?: return
+    if (
+      player.playerError == null &&
+        _state.value.phase != PlayerPhase.ERROR
+    ) {
+      return
+    }
+    val position =
+      lastKnownPositionMs.coerceAtLeast(player.currentPosition).coerceAtLeast(0)
+    val wasPlaying = player.playWhenReady || _state.value.playing
+    recovering = true
+    _state.update {
+      it.copy(
+        phase = PlayerPhase.PREPARING,
+        errorCode = null,
+        errorMessage = "网络已恢复，正在续播…",
+        canRetry = false,
+      )
+    }
+    try {
+      val recovered =
+        try {
+          val refreshed = ticketFlow.refresh(previous.ticketId)
+          ensureNetworkAdvanced(previous, refreshed)
+          refreshed
+        } catch (failure: TicketPlaybackException) {
+          if (failure.reauthRequired) throw failure
+          ticketFlow.acquire(
+            fileId = fileId,
+            deviceId = deviceId,
+            preferredTransports = networkRecoveryPreference(previous),
+          )
+        }
+      current = recovered
+      transportFailures.clear()
+      retriedSameTransport.clear()
+      newTicketAttempts = 0
+      prepare(recovered, position, playWhenReady = wasPlaying)
+    } catch (failure: CancellationException) {
+      throw failure
+    } catch (failure: TicketPlaybackException) {
+      failTicket(failure)
+    } catch (failure: Throwable) {
+      failPlayback("network_recovery_failed", failure)
+    } finally {
+      recovering = false
+    }
+  }
+
+  private fun networkRecoveryPreference(
+    previous: AcquiredPlayback,
+  ): List<PlaybackTransportKind> {
+    val remaining =
+      previous.remainingTransports.filter { it in allowedTransports() }
+    return remaining.ifEmpty { allowedTransports() }
+  }
+
+  private fun ensureNetworkAdvanced(
+    previous: AcquiredPlayback,
+    next: AcquiredPlayback,
+  ) {
+    if (next.ticketId != previous.ticketId) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "播放票据身份发生变化，请重新播放。",
+      )
+    }
+    if (next.transport.kind !in allowedTransports()) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "网络恢复后的播放方式不可用。",
+      )
+    }
+    if (next.transport.kind == previous.transport.kind) {
+      return
+    }
+    val expected = expectedFallback(previous)
+    if (
+      expected == null ||
+        next.transport.kind != expected ||
+        !PlaybackTransportPolicy.isAllowedFallback(
+          previous.transport.kind,
+          next.transport.kind,
+        )
+    ) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "网络恢复后的播放方式没有前进到允许的候选。",
+      )
+    }
+    if (next.transport.kind !in previous.remainingTransports ||
+      next.transport.kind !in allowedTransports()
+    ) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "网络恢复后的播放方式不可用。",
+      )
+    }
+  }
+
   private fun ensureAdvanced(
     previous: AcquiredPlayback,
     next: AcquiredPlayback,
@@ -568,6 +690,28 @@ class PlayerViewModel(
           .getLaunchIntentForPackage(getApplication<Application>().packageName)
       val builder =
         MediaSession.Builder(getApplication<Application>(), player).apply {
+          setCallback(
+            object : MediaSession.Callback {
+              override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+              ): MediaSession.ConnectionResult {
+                val allowed =
+                  MediaControllerPolicy.allows(
+                    packageName = controller.packageName,
+                    uid = controller.uid,
+                    ownUid = Process.myUid(),
+                    ownPackageName = getApplication<Application>().packageName,
+                    isTrusted = controller.isTrusted,
+                  )
+                return if (allowed) {
+                  super.onConnect(session, controller)
+                } else {
+                  MediaSession.ConnectionResult.reject()
+                }
+              }
+            },
+          )
           if (launchIntent != null) {
             setSessionActivity(
               PendingIntent.getActivity(

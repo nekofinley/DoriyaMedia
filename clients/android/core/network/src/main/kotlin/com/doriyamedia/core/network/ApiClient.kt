@@ -27,7 +27,7 @@ class ApiClient(
   private val client: OkHttpClient = OkHttpClient(),
 ) {
   companion object {
-    const val CLIENT_VERSION = "0.1.0"
+    val CLIENT_VERSION = requireNotNull(BuildConfig.CLIENT_VERSION)
     private val PLAYBACK_TICKET_ID = Regex("^pt_[A-Za-z0-9_-]{8,96}$")
     private val PLAYBACK_TICKET_PATH = Regex("^/api/v1/playback/tickets/pt_[A-Za-z0-9_-]{8,96}$")
   }

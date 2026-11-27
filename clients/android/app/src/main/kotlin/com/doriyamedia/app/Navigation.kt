@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.background
@@ -79,6 +80,7 @@ fun DoriyaNavHost(
   finish: () -> Unit,
 ) {
   val appSettings = remember { app.settings }
+  val context = LocalContext.current
   var endpoint by remember { mutableStateOf(app.endpoint()) }
   var serverError by remember { mutableStateOf<String?>(null) }
   val lastInput = remember { appSettings.serverBaseUrl.orEmpty() }
@@ -240,6 +242,9 @@ fun DoriyaNavHost(
           endpoint = null
           dest = Dest.Home
         }
+      },
+      onExportDiagnostics = {
+        DiagnosticsReport.share(context)
       },
       onBack = { dest = Dest.Home },
     )

@@ -27,11 +27,23 @@ pub struct IntegrityLevel {
     pub label: &'static str,
 }
 
-#[derive(Clone, Debug, Serialize, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
 pub struct MpvDiagnostics {
     pub configured: bool,
     pub version: Option<String>,
     pub sha256_prefix: Option<String>,
+    pub signature_check: &'static str,
+}
+
+impl Default for MpvDiagnostics {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            version: None,
+            sha256_prefix: None,
+            signature_check: "not-configured",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
@@ -209,14 +221,21 @@ fn mpv_diagnostics() -> MpvDiagnostics {
         return MpvDiagnostics::default();
     };
     let path = PathBuf::from(path);
-    let sha256_prefix = std::env::var("DORIYA_MPV_SHA256")
+    let sha256_prefix = std::env::var("DORIYA_W0_MPV_SHA256")
+        .or_else(|_| std::env::var("DORIYA_MPV_SHA256"))
         .ok()
         .filter(|value| valid_sha256(value))
         .map(|value| value[..12].to_ascii_lowercase());
+    let signature_check = match std::env::var("DORIYA_W0_MPV_SIGNER_SHA256") {
+        Ok(value) if valid_sha256(&value) => "authenticode-pinned",
+        Ok(_) => "authenticode-pin-invalid",
+        Err(_) => "sha256-content-only",
+    };
     MpvDiagnostics {
         configured: true,
         version: mpv_version(&path),
         sha256_prefix,
+        signature_check,
     }
 }
 

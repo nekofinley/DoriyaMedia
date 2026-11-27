@@ -4,6 +4,8 @@
 //! module only accepts already validated media and control values.
 
 #[cfg(windows)]
+pub mod authenticode;
+#[cfg(windows)]
 pub mod backend;
 #[cfg(windows)]
 pub mod runtime;

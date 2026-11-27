@@ -31,3 +31,7 @@ clients/android/local.properties
 clients/android/.gradle/
 clients/android/.kotlin/
 clients/android/**/build/
+# Never commit signing material or local keystore configuration.
+clients/android/**/*.jks
+clients/android/**/*.keystore
+clients/android/**/keystore.properties

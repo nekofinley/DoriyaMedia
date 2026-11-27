@@ -110,3 +110,61 @@ export function normalizePlaybackView(view) {
     errorCode,
   }
 }
+
+/**
+ * The updater DTO is deliberately tiny. Rebuild it field-by-field so a
+ * manifest/installer URL, query token, signature, or staging path can never
+ * reach a Vue component even if a future Rust response adds one.
+ */
+export function normalizeUpdateStatus(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('The updater returned an invalid state.')
+  }
+  const version = (candidate) =>
+    typeof candidate === 'string' && /^\d+\.\d+\.\d+$/.test(candidate)
+      ? candidate
+      : null
+  const kind = value.kind === 'upgrade' || value.kind === 'rollback'
+    ? value.kind
+    : null
+  const size = Number(value.size)
+  const checked = Number(value.lastCheckedAt)
+  const prefix = typeof value.stagedSha256Prefix === 'string'
+    ? value.stagedSha256Prefix.toLowerCase()
+    : ''
+  return {
+    configured: value.configured === true,
+    currentVersion: version(value.currentVersion) || '0.0.0',
+    channel: typeof value.channel === 'string' ? value.channel.slice(0, 32) : '',
+    availableVersion: version(value.availableVersion),
+    kind,
+    size: Number.isSafeInteger(size) && size > 0 && size <= 512 * 1024 * 1024
+      ? size
+      : null,
+    staged: value.staged === true,
+    stagedSha256Prefix: /^[0-9a-f]{12}$/.test(prefix) ? prefix : null,
+    lastCheckedAt: Number.isSafeInteger(checked) && checked > 0 ? checked : null,
+  }
+}
+
+export function normalizeDiagnosticsExport(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('The diagnostics exporter returned an invalid result.')
+  }
+  const fileName = typeof value.fileName === 'string' ? value.fileName : ''
+  const bytes = Number(value.bytes)
+  const sha256 = typeof value.sha256 === 'string' ? value.sha256.toLowerCase() : ''
+  if (
+    !fileName
+    || fileName.includes('/')
+    || fileName.includes('\\')
+    || fileName.startsWith('.')
+    || !Number.isSafeInteger(bytes)
+    || bytes <= 0
+    || bytes > 256 * 1024
+    || !/^[0-9a-f]{64}$/.test(sha256)
+  ) {
+    throw new Error('The diagnostics exporter returned an invalid result.')
+  }
+  return { fileName, bytes, sha256 }
+}

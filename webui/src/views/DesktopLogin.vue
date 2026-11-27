@@ -2,6 +2,7 @@
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
+import AppSettingsDialog from '../components/AppSettingsDialog.vue'
 import { platform } from '../platform/index.js'
 import { isTerminalSessionError } from '../platform/contract.js'
 import { loadMe, resetAuth } from '../auth.js'
@@ -21,6 +22,7 @@ const error = ref('')
 const busy = ref(false)
 const copyStatus = ref('')
 const verificationInput = ref(null)
+const settingsOpen = ref(false)
 
 const redirectTarget = computed(() => sanitizeDesktopRedirect(route.query.redirect))
 const sessionIssue = computed(() => {
@@ -321,9 +323,11 @@ async function copyVerificationUri() {
       <footer>
         <AppIcon name="lock" :size="13" />
         DPAPI CurrentUser · 无 Web Cookie · 无通用网络桥
+        <button class="settings-link" type="button" @click="settingsOpen = true">应用设置</button>
       </footer>
     </section>
   </main>
+  <AppSettingsDialog v-model:open="settingsOpen" />
 </template>
 
 <style scoped>
@@ -428,6 +432,14 @@ footer {
   margin-top: 30px; padding-top: 18px; border-top: 1px solid var(--line-1);
   color: var(--text-4); font-size: 11px;
 }
+.settings-link {
+  margin-left: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.settings-link:hover { color: var(--text-1); }
 .flash { margin-top: 16px; }
 @media (max-width: 560px) {
   .panel { border-radius: 20px 6px 20px 6px; }

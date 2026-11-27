@@ -55,10 +55,16 @@ fn mpv_backend_config(
     use crate::player::controller::BackendError;
 
     let executable = std::env::var_os("DORIYA_MPV_PATH").ok_or(BackendError::NotInstalled)?;
-    let sha256 = std::env::var("DORIYA_MPV_SHA256").map_err(|_| BackendError::NotInstalled)?;
-    mpv::backend::MpvBackendConfig::new(
+    let sha256 = std::env::var("DORIYA_W0_MPV_SHA256")
+        .or_else(|_| std::env::var("DORIYA_MPV_SHA256"))
+        .map_err(|_| BackendError::NotInstalled)?;
+    let signer_sha256 = std::env::var("DORIYA_W0_MPV_SIGNER_SHA256")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    mpv::backend::MpvBackendConfig::new_with_signer(
         executable,
         sha256,
+        signer_sha256,
         allow_loopback_http,
         Arc::new(TauriSurfaceHost::new(window)),
     )
@@ -111,6 +117,7 @@ pub fn run() {
                     player::system_integration::SystemIntegration::install(window, manager.clone());
                 app.manage(manager);
                 app.manage(system);
+                app.manage(updater::UpdateService::from_build(update_staging_root()));
             }
             #[cfg(not(windows))]
             {
@@ -121,6 +128,7 @@ pub fn run() {
                 tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
                 app.manage(native_manager(storage, allow_loopback_http));
                 app.manage(player::system_integration::SystemIntegration::default());
+                app.manage(updater::UpdateService::from_build(update_staging_root()));
             }
             Ok(())
         })
@@ -172,9 +180,22 @@ pub fn run() {
             commands::w2_player_surface,
             commands::w2_player_fullscreen,
             commands::w4_export_diagnostics,
+            commands::w4_update_status,
+            commands::w4_update_check,
+            commands::w4_update_download,
+            commands::w4_update_install,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the DoriyaMedia Windows client");
+}
+
+fn update_staging_root() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("DoriyaMedia")
+        .join("windows-client")
+        .join("updates")
 }
 
 fn install_stderr_logger() {

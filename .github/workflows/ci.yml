@@ -2,23 +2,49 @@ name: CI
 
 # 注意：这里用的 action 跑在 Node 24 上，要求 runner >= v2.327.1。
 # GitHub 托管的 ubuntu-latest 已满足；自建 runner 需要先升级。
+#
+# 这个 workflow 只负责服务端与协议：
+#   - 路径过滤到服务端/协议相关文件，客户端提错不会因为这里失败而阻塞；
+#   - Windows / Android 的构建在各自的 client-*.yml 里，失败互不影响。
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'protocol/**'
+      - 'go.mod'
+      - 'go.sum'
       - 'testdata/**'
-      - '.uitest/**'
+      - 'scripts/protocolcheck/**'
+      - 'scripts/check-protocol.ps1'
+      - 'scripts/check-protocol.sh'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'protocol/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'testdata/**'
+      - 'scripts/protocolcheck/**'
+      - 'scripts/check-protocol.ps1'
+      - 'scripts/check-protocol.sh'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    name: 构建与测试
+  server:
+    name: 服务端构建与测试
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -34,10 +60,6 @@ jobs:
       - name: go test
         run: go test ./...
 
-      - name: Protocol contract
-        shell: pwsh
-        run: ./scripts/check-protocol.ps1
-
       # 编译目标平台，确保发布用的交叉编译路径不会挂
       - name: Build (linux/amd64)
         env:
@@ -45,3 +67,22 @@ jobs:
           GOOS: linux
           GOARCH: amd64
         run: go build -trimpath -o /tmp/doriyamedia ./cmd/doriyamedia
+
+  protocol:
+    name: 协议 fixture 校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+          # scripts/protocolcheck 是独立 module，缓存键要带上它的 go.sum
+          cache-dependency-path: |
+            go.sum
+            scripts/protocolcheck/go.sum
+
+      # check-protocol.ps1 的 bash 等价物；Windows 本地仍用 .ps1。
+      - name: Protocol contract
+        run: bash scripts/check-protocol.sh

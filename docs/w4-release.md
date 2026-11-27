@@ -120,17 +120,37 @@ offset 24          exponent (BE)
 `WINDOWS_SIGNING_PFX_PASSWORD`）或本机证书存储。签名证书的 SHA-256 pin 建议同时写进
 `WINDOWS_SIGNING_SHA256` secret，CI 用它做二次校验。
 
+### 产品运行时校验
+
+- **mpv sidecar**：启动时由 `mpv/runtime.rs` 在同一个只读句柄上先比对
+  `DORIYA_W0_MPV_SHA256`（兼容旧的 `DORIYA_MPV_SHA256`），再执行离线 WinTrust
+  Authenticode 校验。配置了 `DORIYA_W0_MPV_SIGNER_SHA256` 时，leaf signer 的
+  SHA-256 必须与 pin 精确相等，否则以 `mpv_signer_missing|invalid|mismatch`
+  拒绝启动；未配置 pin 时保持内容钉扎，并在诊断报告的 `mpv.signature_check`
+  标记 `sha256-content-only`（不是“已签名发布者校验”）；pin 格式非法时标记
+  `authenticode-pin-invalid` 并拒绝启动 mpv。
+- **安装包**：`w4_update_install` 在启动 NSIS 前重新读取暂存文件，重新计算
+  SHA-256，并在配置了 `DORIYA_W0_INSTALLER_SIGNER_SHA256`（或兼容名
+  `DORIYA_INSTALLER_SIGNER_SHA256`）时再次校验 Authenticode leaf signer。
+  校验失败不会调用 `ShellExecuteW`；没有任何静默安装路径。
+
 ## 6. 诊断导出
 
 命令：`w4_export_diagnostics`（`clients/windows/src-tauri/src/diagnostics.rs`）。
 默认写到 `%LOCALAPPDATA%\DoriyaMedia\windows-client\diagnostics\diagnostics-<unix>-<rand>.json`，
 先写临时文件再 rename，上限 256 KiB，返回 `{fileName, bytes, sha256}`。
 
+产品入口在原生客户端的头像菜单 →「应用设置」→「诊断」。任务卡里的 `/settings`
+是 Web 管理后台路由（Tauri capability `adminSettings=false`），因此不能把
+更新/诊断放进那个页面；原生端使用独立的 `AppSettingsDialog.vue`，UI 只显示
+文件名、大小和前 16 位 SHA-256，不显示目录路径。
+
 报告只包含白名单字段：
 
 ```
 schema_version, generated_at_unix, app_version, os, arch, os_version,
-webview2_version, integrity{rid,label}, mpv{configured,version,sha256_prefix},
+webview2_version, integrity{rid,label},
+mpv{configured,version,sha256_prefix,signature_check},
 recent_errors[{at_unix, code}]
 ```
 
@@ -142,6 +162,25 @@ recent_errors[{at_unix, code}]
 
 **日志禁区**（与卡片一致）：不含令牌/Cookie/DPAPI blob/完整 URL/原始 Header/媒体绝对路径。
 报告结构里根本没有这些字段，写不进去；有测试断言任意输入字符串（含 URL、路径）都不会出现在导出内容里。
+
+## 6.1 更新检查 UI
+
+原生端头像菜单 →「应用设置」→「应用更新」：
+
+1. 打开时调用 `w4_update_status`，只拿 `currentVersion`、`availableVersion`、
+   `kind`、`size`、`staged`、`stagedSha256Prefix`、`lastCheckedAt`；
+2. 没有编译期 `DORIYA_UPDATE_PUBKEY_B64` / `DORIYA_UPDATE_MANIFEST_URL` 时固定显示
+   **「更新未配置」**，不发起网络请求，也不会退化成“不校验清单”；
+3. `w4_update_check` 下载 `latest.json` 与同名 `.sig`（文件名后追加 `.sig`，保留
+   清单 URL 的 query），禁止重定向、限制 64 KiB/1 KiB、按清单原始字节验签；
+4. `w4_update_download` 写入 `%LOCALAPPDATA%\DoriyaMedia\windows-client\updates`，
+   通过 `w4-update-progress` 事件回报 `{downloaded,total}`，完成后返回 12 位
+   SHA-256 前缀；
+5. 「启动安装程序」先弹 `window.confirm`，Rust 端还要求 `confirmed=true`，并在
+   `ShellExecuteW` 前做第二次 SHA-256/Authenticode 校验。
+
+清单 URL、query、签名内容、暂存路径都不进入 WebView DTO；`platform/contract.js`
+的 `normalizeUpdateStatus` 逐字段重建对象，额外字段直接丢弃。
 
 ## 7. CI
 
@@ -186,13 +225,28 @@ cargo test --workspace --locked -- --test-threads=1
 | --- | --- |
 | `pnpm typecheck` | OK（边界检查已从“W1 禁止打包”更新为“只允许 NSIS + currentUser”） |
 | `pnpm test` | 4/4 |
-| `pnpm --dir webui test` | 126/126 |
+| `pnpm --dir webui test` | 133/133 |
 | `cargo fmt --all -- --check` | OK |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | OK |
-| `cargo test --workspace --locked -- --test-threads=1` | 236 passed / 2 ignored |
+| `cargo test --workspace --locked -- --test-threads=1` | 247 passed / 2 ignored |
 | `scripts/test-update-signing.ps1` | PASS（签名清单接受 + 篡改字节被拒） |
 | `clients/windows/scripts/test-signing-flow.ps1` | PASS（签名有效 + 错误 pin 被拒） |
 | `pnpm tauri build` | 成功，产出 `DoriyaMedia_0.1.0_x64-setup.exe` |
+| `pnpm tauri build --debug` | 成功，产出 debug exe + NSIS 安装包 |
+
+产品接线冒烟（debug exe，直接启动并 `icacls ... /setintegritylevel M`）：
+
+- 登录页「应用设置」显示当前版本 `0.1.0` 与 **「更新未配置」**；
+- 点击「导出诊断报告」成功，返回
+  `diagnostics-<unix>-<rand>.json / 514 B / f28047d36f107352…`；
+- 实际导出 JSON 只含 `app_version`、OS、WebView2、integrity、mpv 和错误码，
+  断言不含 `http`、`C:\`、`token`、`cookie`、`Authorization`；
+- mpv 未配置时 `mpv.signature_check = "not-configured"`。
+
+> `clients/windows/run-debug.ps1` 在本机 PowerShell 下会在第一条 native stderr
+> 输出（`[INFO] process integrity is medium`）处触发 `NativeCommandError` 并退出
+> （脚本自身 `$ErrorActionPreference = 'Stop'` + `*>` 重定向）。上面的冒烟改为
+> 直接启动 exe 完成；脚本本身未改，留给 W2 修复。
 
 产物：`target/release/doriyamedia-windows.exe` 4.45 MiB（4,670,976 B），
 `target/release/bundle/nsis/DoriyaMedia_0.1.0_x64-setup.exe` 1.81 MiB（1,901,951 B，
@@ -214,8 +268,8 @@ SHA-256 `6D9E3C0CC2180A48CD0013E15D38A13DDBF283D958096F98D31F457D98514A80`）。
 | Windows 10 22H2 / Windows 11 实机安装、升级、卸载 | 未测（本环境只有一台 Win11 开发机，且不跑 release 安装） |
 | 真实 CA 证书签名 + 时间戳 | 未测（无真实证书；自签名流程已跑通） |
 | 已签名安装包的 SmartScreen 行为 | 未测 |
-| 更新检查的 UI 流程（提示、进度、重启） | 未接入：`updater` 目前是库 + 测试，没有 Tauri 命令/界面 |
-| mpv sidecar 的运行时 Authenticode 校验 | 未接线：`verify-release.ps1` 支持 `-MpvPath` pin，但 App 启动时未调用 |
+| 更新检查的 UI 流程（提示、进度、重启） | 已接入本机「更新未配置」路径并做过 debug 冒烟；带真实签名清单的网络下载与安装未在本机验证 |
+| mpv sidecar 的运行时 Authenticode 校验 | 已接线并有单元测试；本机无签名 mpv，未做真实发布者 pin 的 3/3 启动验证 |
 | 断网/超时/磁盘满情况下的下载中断 | 部分覆盖（单元测试覆盖大小/哈希失败与 partial 清理），未做真实断网演练 |
 | ARM64 | 明确不支持 |
 
@@ -224,4 +278,7 @@ SHA-256 `6D9E3C0CC2180A48CD0013E15D38A13DDBF283D958096F98D31F457D98514A80`）。
 - 撤下 `latest.json` ⇒ 所有客户端停止看到更新（最安全，影响面最小）；
 - 发布更高 `sequence` + `revoked_versions` 清单 ⇒ 只回滚受影响的版本；
 - 构建时不带 `DORIYA_UPDATE_PUBKEY_B64` ⇒ 客户端拒绝一切清单（编译期总开关）；
+- 不设 `DORIYA_UPDATE_MANIFEST_URL` ⇒ UI 固定显示「更新未配置」；
+- 移除 `DORIYA_W0_MPV_SIGNER_SHA256` / `DORIYA_W0_INSTALLER_SIGNER_SHA256`
+  ⇒ 回到内容哈希钉扎（诊断会标记 `sha256-content-only`），不会静默放行错误签名；
 - 运行时遥控开关沿用现有策略：`native_player_enabled`、`direct_http_enabled`、`direct_dash_enabled`。

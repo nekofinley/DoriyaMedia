@@ -25,6 +25,7 @@ class DoriyaApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
+    LocalCrashReporter(this, BuildConfig.CLIENT_VERSION).install()
     playbackSessionHost = AndroidPlaybackSessionHost(this)
     settings = AppSettings(this)
     session = SessionManager(

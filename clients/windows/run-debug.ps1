@@ -22,4 +22,5 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir 'run-debug.log'
 
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9223 --enable-logging=stderr --v=1'
+$ErrorActionPreference = 'Continue'
 & $exe *> $log

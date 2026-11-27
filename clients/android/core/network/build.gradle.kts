@@ -2,11 +2,17 @@ plugins {
   alias(libs.plugins.android.library)
 }
 
+val clientVersionName = rootProject.extra["doriyaClientVersionName"] as String
+
 android {
   namespace = "com.doriyamedia.core.network"
   compileSdk = 37
   defaultConfig {
     minSdk = 28
+    buildConfigField("String", "CLIENT_VERSION", "\"$clientVersionName\"")
+  }
+  buildFeatures {
+    buildConfig = true
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_17

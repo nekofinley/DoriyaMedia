@@ -12,11 +12,13 @@ on:
     paths:
       - 'clients/windows/**'
       - 'webui/**'
+      - 'scripts/check-release-version.ps1'
       - '.github/workflows/client-windows.yml'
   pull_request:
     paths:
       - 'clients/windows/**'
       - 'webui/**'
+      - 'scripts/check-release-version.ps1'
       - '.github/workflows/client-windows.yml'
   workflow_dispatch:
 
@@ -49,20 +51,21 @@ jobs:
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: 9.5.0
 
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 22.4.1
           cache: pnpm
           cache-dependency-path: |
             webui/pnpm-lock.yaml
             clients/windows/pnpm-lock.yaml
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
 
       - name: Cache cargo

@@ -1,4 +1,4 @@
-# DoriyaMedia Android client (A1 + A2 + A3)
+# DoriyaMedia Android client (A1–A4)
 
 Compose + MVVM Android shell: device authorization, library browsing, item
 detail, season/episode navigation, Media3 playback, progress reporting, and
@@ -14,13 +14,22 @@ Playback runs in an ExoPlayer owned by the player view model, with a
 focus, pause on headphone disconnect, and basic Picture-in-Picture. The
 `libmpv_fallback_enabled` switch is plumbed through the player state machine
 but always selects Media3 today; no native libmpv/FFmpeg runtime is bundled.
+Release builds enable R8/resource shrinking, read signing material only from
+Gradle properties or environment variables, and stay unsigned when no release
+key is configured. Local crash records and the diagnostics export are redacted;
+nothing is uploaded automatically. See `docs/a4-release.md`.
+
+`versionCode` / `versionName` are defined once in the root `build.gradle.kts`
+and injected into both app and network `BuildConfig`; release CI verifies the
+defaults with `scripts/check-release-version.ps1`.
 
 ## Modules
 
 ```text
 clients/android/
   app/              Application wiring, navigation, Custom Tab launcher,
-                    version gate, debug-only cleartext policy
+                    version gate, crash/diagnostics redaction, debug-only
+                    cleartext policy, release signing configuration
   core/network/     API v1 models, ApiClient, PKCE, stable error mapping
   core/security/    Keystore-wrapped data key, AES-GCM session codec,
                     encrypted file storage, SessionManager refresh state machine
@@ -67,12 +76,15 @@ run as plain JVM tests against `protocol/fixtures/*.json` and MockWebServer.
 ```powershell
 Set-Location C:\Users\Administrator\DoriyaMedia\clients\android
 .\gradlew.bat :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+.\gradlew.bat testDebugUnitTest
 .\gradlew.bat :core:network:testDebugUnitTest :core:security:testDebugUnitTest
 .\gradlew.bat :core:player:testDebugUnitTest :feature:library:testDebugUnitTest
 .\gradlew.bat :feature:player:testDebugUnitTest
 .\gradlew.bat :app:connectedDebugAndroidTest
 .\gradlew.bat :core:player:connectedDebugAndroidTest
 .\gradlew.bat :app:bundleRelease
+.\gradlew.bat :app:lintRelease :app:testReleaseUnitTest
+.\gradlew.bat :app:assembleRelease
 ```
 
 `local.properties` pins the SDK path locally and is gitignored. Dependency
@@ -94,18 +106,25 @@ credentials and never renders a WebView.
   encrypted session behavior, playback ticket/recovery/header policy, progress
   queues, direct-dash validation/fallback ordering, player feature gates, and
   view models.
-- `:app:lintDebug` passes for the integrated app with 0 errors (13 warnings,
+- `:app:lintDebug` and `:app:lintRelease` pass with 0 errors (13/15 warnings,
   including the expected exported `MediaSessionService` warning and newer
   dependency suggestions).
-- `:app:assembleDebug` and `:app:bundleRelease` pass. The AAB is unsigned
-  because A3 does not add a release signing key.
+- `:app:assembleDebug`, `:app:testReleaseUnitTest`, `:app:assembleRelease` and
+  `:app:bundleRelease` pass with R8 and resource shrinking enabled. Without a
+  configured release key the outputs are unsigned; a temporary local test key
+  produced signed APK/AAB and verified them with `apksigner`/`jarsigner`.
 - Earlier A1 emulator run (API 37 x86_64 ATD): 4 instrumented tests passed,
   including real Android Keystore encrypt/decrypt and Custom Tab URL policy.
-- API 37 x86_64 ATD, `:app:connectedDebugAndroidTest`: 8/8 passed, covering
+- API 37 x86_64 ATD, `:app:connectedDebugAndroidTest`: 10/10 passed, covering
   Keystore, Custom Tab URL policy, the media-playback foreground service
-  declaration, PiP declaration, a real `MediaSession` controller receiving core
-  transport commands, and a foreground media notification posted by
-  `MediaSessionService` for active playback.
+  declaration, PiP declaration, a real `MediaSession` controller advertising
+  core transport commands, and a foreground media notification posted by
+  `MediaSessionService` for active playback, plus local crash-record redaction
+  and diagnostics export.
+- API 37 x86_64 ATD, R8 release smoke: installed signed versionCode 1, upgraded
+  to versionCode 2, rejected the versionCode 1 downgrade with
+  `INSTALL_FAILED_VERSION_DOWNGRADE`, and launched the minified release app
+  without a fatal crash.
 - API 37 x86_64 ATD, `:core:player:connectedDebugAndroidTest`: 10/10 passed.
   The direct-dash cases use real HTTPS loopback video and audio sources and
   Media3 `MergingMediaSource`, assert both track types, run 20 position-checked
