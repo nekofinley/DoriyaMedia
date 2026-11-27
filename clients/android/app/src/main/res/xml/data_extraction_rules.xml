@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <exclude domain="file" path="session.bin" />
+        <exclude domain="file" path="session.key" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="session.bin" />
+        <exclude domain="file" path="session.key" />
+    </device-transfer>
+</data-extraction-rules>

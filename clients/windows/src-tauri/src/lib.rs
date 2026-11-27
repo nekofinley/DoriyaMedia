@@ -87,6 +87,7 @@ pub fn run() {
             let allow_loopback_http = cfg!(debug_assertions);
             #[cfg(windows)]
             {
+                log_integrity_level();
                 let local_app_data = std::env::var_os("LOCALAPPDATA")
                     .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
                 let data_directory =
@@ -171,6 +172,78 @@ fn install_stderr_logger() {
     let logger = LOGGER.get_or_init(StderrLogger::default);
     if log::set_logger(logger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
+/// A process launched from a Low-integrity directory is itself Low integrity.
+/// WebView2 then cannot create its browser process and fails with
+/// `msedge.dll +0x34b1d3e` / `0x80000003`, leaving the app window empty.
+#[cfg(windows)]
+fn log_integrity_level() {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // `TOKEN_MANDATORY_LABEL` contains pointers, so the buffer must be
+    // pointer-aligned; a `[u8; N]` is not.
+    let mut info = [0u64; 8];
+
+    fn describe(rid: u32) -> &'static str {
+        match rid {
+            0x0000 => "untrusted",
+            0x1000 => "low (WebView2 cannot start; the workspace is tagged Low)",
+            0x2000 => "medium",
+            0x2100 => "medium-plus",
+            0x3000 => "high",
+            0x4000 => "system",
+            _ => "unrecognized",
+        }
+    }
+
+    // SAFETY: the buffer is pointer-aligned and large enough for the fixed
+    // `TOKEN_MANDATORY_LABEL`, its length is passed to the API, and the token
+    // handle is closed on every path.
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            log::warn!("could not read the process integrity level");
+            return;
+        }
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            info.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&info) as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            log::warn!("could not read the process integrity level");
+            return;
+        }
+
+        let label = &*(info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        let sid = label.Label.Sid;
+        let count = GetSidSubAuthorityCount(sid);
+        if sid.is_null() || count.is_null() || *count == 0 {
+            return;
+        }
+        let rid = *GetSidSubAuthority(sid, u32::from(*count - 1));
+        if rid == 0x1000 {
+            log::warn!(
+                "process integrity is {}; expect an empty window until the executable is raised to Medium with `icacls <exe> /setintegritylevel M`",
+                describe(rid)
+            );
+        } else {
+            log::info!("process integrity is {}", describe(rid));
+        }
     }
 }
 

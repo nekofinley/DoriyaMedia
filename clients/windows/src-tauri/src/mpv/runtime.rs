@@ -322,7 +322,7 @@ impl MpvRuntime {
         let client = pipe_server
             .connect_client_until(startup_deadline)
             .map_err(MpvError::from)?;
-        let arguments = fixed_mpv_arguments(config.video_target);
+        let arguments = fixed_mpv_arguments(config.video_target, media_policy);
         let environment = sidecar_environment();
         let job = JobObject::new_kill_on_close().map_err(MpvError::from)?;
         let mut child = SidecarChild::spawn_restricted(
@@ -716,7 +716,12 @@ fn parse_sha256(value: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn fixed_mpv_arguments(video_target: isize) -> Vec<OsString> {
+fn fixed_mpv_arguments(video_target: isize, media_policy: MediaPolicy) -> Vec<OsString> {
+    let protocols = if media_policy.allows_loopback_http() {
+        "http,https,tcp,tls,crypto,httpproxy"
+    } else {
+        "https,tcp,tls,crypto,httpproxy"
+    };
     vec![
         OsString::from("--no-config"),
         OsString::from("--no-load-scripts"),
@@ -734,8 +739,12 @@ fn fixed_mpv_arguments(video_target: isize) -> Vec<OsString> {
         OsString::from("--tls-verify=yes"),
         OsString::from("--ytdl=no"),
         OsString::from("--network-timeout=15"),
-        OsString::from("--stream-lavf-o-append=protocol_whitelist=https,tcp,tls,crypto,httpproxy"),
-        OsString::from("--demuxer-lavf-o-append=protocol_whitelist=https,tcp,tls,crypto,httpproxy"),
+        OsString::from(format!(
+            "--stream-lavf-o-append=protocol_whitelist={protocols}"
+        )),
+        OsString::from(format!(
+            "--demuxer-lavf-o-append=protocol_whitelist={protocols}"
+        )),
         OsString::from("--stream-lavf-o-append=max_redirects=3"),
         OsString::from("--demuxer-lavf-o-append=max_redirects=3"),
         OsString::from("--input-ipc-client=fd://0"),
@@ -1040,7 +1049,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fixed_arguments_have_mandatory_isolation_flags_and_one_wid() {
-        let args = fixed_mpv_arguments(0x1234);
+        let args = fixed_mpv_arguments(0x1234, MediaPolicy::strict());
         let args = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1066,6 +1075,30 @@ pub(crate) mod tests {
         assert!(!args.iter().any(|arg| arg.starts_with("--input-ipc-server")));
         assert!(!args.iter().any(|arg| arg.contains("https://")));
         assert!(!args.iter().any(|arg| arg.contains(r"\\.\pipe\")));
+    }
+
+    #[test]
+    fn loopback_debug_policy_adds_http_to_both_lavf_whitelists() {
+        fn whitelists(policy: MediaPolicy) -> Vec<String> {
+            fixed_mpv_arguments(0x1234, policy)
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .filter(|arg| arg.contains("protocol_whitelist="))
+                .collect()
+        }
+
+        let strict = whitelists(MediaPolicy::strict());
+        assert_eq!(strict.len(), 2);
+        for arg in &strict {
+            assert!(arg.contains("protocol_whitelist=https,tcp,tls,crypto,httpproxy"));
+            assert!(!arg.contains("protocol_whitelist=http,"));
+        }
+
+        let loopback = whitelists(MediaPolicy::allow_loopback_http());
+        assert_eq!(loopback.len(), 2);
+        for arg in &loopback {
+            assert!(arg.contains("protocol_whitelist=http,https,tcp,tls,crypto,httpproxy"));
+        }
     }
 
     #[test]
@@ -1523,5 +1556,453 @@ pub(crate) mod tests {
         assert!(first.starts_with(PIPE_NAME_PREFIX));
         assert_eq!(first.len(), PIPE_NAME_PREFIX.len() + 32);
         assert_ne!(first, second);
+    }
+
+    /// Opt-in smoke against the real installed mpv. It exercises the exact
+    /// production spawn path (restricted handle inheritance, `fd://0` IPC,
+    /// Job Object, identity checks) plus a loopback Range fixture and a
+    /// capability-shaped VTT subtitle.
+    ///
+    /// Run with:
+    /// `cargo test --locked real_mpv_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires an installed mpv and a desktop session for --wid"]
+    fn real_mpv_end_to_end_loads_subtitle_and_seeks() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+
+        const CLASS_NAME: &[u16] = &[
+            b'D' as u16,
+            b'o' as u16,
+            b'r' as u16,
+            b'i' as u16,
+            b'y' as u16,
+            b'a' as u16,
+            b'S' as u16,
+            b'm' as u16,
+            b'o' as u16,
+            b'k' as u16,
+            b'e' as u16,
+            0,
+        ];
+        const VTT: &[u8] = b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nDoriya smoke\n";
+
+        unsafe extern "system" fn window_proc(
+            window: *mut std::ffi::c_void,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                    window, message, wparam, lparam,
+                )
+            }
+        }
+
+        struct HiddenWindow(isize);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: The handle is the hidden top-level window this
+                    // test created and it is destroyed exactly once.
+                    unsafe {
+                        DestroyWindow(self.0 as *mut std::ffi::c_void);
+                    }
+                }
+            }
+        }
+
+        fn hidden_window() -> HiddenWindow {
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(window_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: CLASS_NAME.as_ptr(),
+            };
+            // SAFETY: The class name is NUL-terminated and the struct is live.
+            let atom = unsafe { RegisterClassW(&class) };
+            if atom == 0 {
+                // SAFETY: This only reads the calling thread's last-error value.
+                let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                assert_eq!(
+                    error,
+                    windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS,
+                    "register test window class"
+                );
+            }
+            // SAFETY: The class is registered and all handles are either
+            // process-owned or null.
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    CLASS_NAME.as_ptr(),
+                    CLASS_NAME.as_ptr(),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    320,
+                    180,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!window.is_null(), "create hidden test window");
+            HiddenWindow(window as isize)
+        }
+
+        struct FixtureServer {
+            // Kept last so the thread observes `stop` before the handle drops.
+            stop: std::sync::Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<()>>,
+            port: u16,
+        }
+        impl Drop for FixtureServer {
+            fn drop(&mut self) {
+                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = TcpStream::connect(("127.0.0.1", self.port));
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        fn serve(
+            stream: &mut TcpStream,
+            media: &[u8],
+            media_path: &str,
+            subtitle_path: &str,
+            expected_referer: &str,
+            expected_user_agent: &str,
+            requests: &Mutex<Vec<String>>,
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().expect("clone fixture stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                return;
+            }
+            let mut header_bytes = 0usize;
+            let mut range = None;
+            let head = request_line.starts_with("HEAD ");
+            let mut referers = Vec::new();
+            let mut user_agents = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                header_bytes += line.len();
+                assert!(header_bytes < 16 * 1024, "oversized fixture request");
+                let (name, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+                let name = name.to_ascii_lowercase();
+                let value = value.trim();
+                if name == "range" {
+                    range = Some(value.to_owned());
+                } else if name == "referer" {
+                    referers.push(value.to_owned());
+                } else if name == "user-agent" {
+                    user_agents.push(value.to_owned());
+                }
+            }
+            let target = request_line.split_whitespace().nth(1).unwrap_or("");
+            requests
+                .lock()
+                .expect("fixture request log")
+                .push(request_line.trim_end().to_owned());
+
+            // mpv appends its own User-Agent after the injected header, so the
+            // fixture accepts any User-Agent line that carries the injected
+            // value but requires the exact Referer.
+            let header_mismatch = !referers.iter().any(|value| value == expected_referer)
+                || !user_agents.iter().any(|value| value == expected_user_agent);
+            let (status, headers, body): (&str, Vec<String>, &[u8]) = if header_mismatch {
+                (
+                    "403 Forbidden",
+                    vec!["Content-Length: 0".to_owned()],
+                    &[][..],
+                )
+            } else if target == subtitle_path {
+                (
+                    "200 OK",
+                    vec![
+                        "Content-Type: text/vtt".to_owned(),
+                        format!("Content-Length: {}", VTT.len()),
+                    ],
+                    VTT,
+                )
+            } else if target == media_path {
+                let size = media.len();
+                let (start, end, partial) = match range.as_deref() {
+                    Some(value) => {
+                        let value = value.trim_start_matches("bytes=");
+                        let (start, end) = value.split_once('-').unwrap_or(("0", ""));
+                        let start = start.parse::<usize>().unwrap_or(0).min(size - 1);
+                        let end = if end.is_empty() {
+                            size - 1
+                        } else {
+                            end.parse::<usize>().unwrap_or(size - 1).min(size - 1)
+                        };
+                        (start, end, true)
+                    }
+                    None => (0, size - 1, false),
+                };
+                let slice = &media[start..=end];
+                let mut headers = vec![
+                    "Content-Type: video/mp4".to_owned(),
+                    "Accept-Ranges: bytes".to_owned(),
+                    format!("Content-Length: {}", slice.len()),
+                ];
+                if partial {
+                    headers.push(format!("Content-Range: bytes {start}-{end}/{size}"));
+                }
+                (
+                    if partial {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    },
+                    headers,
+                    slice,
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    vec!["Content-Length: 0".to_owned()],
+                    &[][..],
+                )
+            };
+
+            let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+            for header in headers {
+                response.push_str(&header);
+                response.push_str("\r\n");
+            }
+            response.push_str("\r\n");
+            let _ = stream.write_all(response.as_bytes());
+            if !head {
+                let _ = stream.write_all(body);
+            }
+            let _ = stream.flush();
+        }
+
+        let media_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("spikes/windows-player/fixtures/synthetic/s1-h264-aac.mp4");
+        let media = fs::read(&media_path).expect("read synthetic fixture");
+        let token = format!("doriya-smoke-{}", std::process::id());
+        let media_target = format!("/{token}/s1-h264-aac.mp4");
+        let subtitle_target =
+            "/api/v1/playback/subtitle-sessions/ss_abcdefghijklmnopqrstuvwx/subtitle.vtt"
+                .to_owned();
+        let referer = "https://www.bilibili.com/".to_owned();
+        let user_agent = "Doriya-W2-Smoke/1".to_owned();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture");
+        let port = listener.local_addr().expect("fixture addr").port();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let thread = {
+            let stop = stop.clone();
+            let requests = requests.clone();
+            let media = media.clone();
+            let media_target = media_target.clone();
+            let subtitle_target = subtitle_target.clone();
+            let referer = referer.clone();
+            let user_agent = user_agent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let media = media.clone();
+                    let media_target = media_target.clone();
+                    let subtitle_target = subtitle_target.clone();
+                    let referer = referer.clone();
+                    let user_agent = user_agent.clone();
+                    let requests = requests.clone();
+                    // mpv opens speculative connections and keeps them idle;
+                    // one thread per connection keeps later GETs from being
+                    // serialized behind them.
+                    std::thread::spawn(move || {
+                        serve(
+                            &mut stream,
+                            &media,
+                            &media_target,
+                            &subtitle_target,
+                            &referer,
+                            &user_agent,
+                            &requests,
+                        );
+                    });
+                }
+            })
+        };
+        let fixture = FixtureServer {
+            stop,
+            thread: Some(thread),
+            port,
+        };
+
+        let application = hidden_window();
+        let executable = env::var_os("DORIYA_MPV_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MPV Player\mpv.exe"));
+        let digest = {
+            let mut file = File::open(&executable).expect("open mpv");
+            let mut digest = Sha256::new();
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = file.read(&mut buffer).expect("hash mpv");
+                if read == 0 {
+                    break;
+                }
+                digest.update(&buffer[..read]);
+            }
+            digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let policy = MediaPolicy::allow_loopback_http();
+        let launch = MpvLaunchConfig::new(executable, &digest, application.0).expect("launch cfg");
+        let spawned_at = Instant::now();
+        let mut runtime = match MpvRuntime::spawn_with_policy(launch, policy) {
+            Ok(runtime) => runtime,
+            Err(error) => panic!("spawn real mpv: {error:?}"),
+        };
+        eprintln!(
+            "spawn + fd://0 first acknowledgement: {:?}",
+            spawned_at.elapsed()
+        );
+        eprintln!("fixture pid={} port={port}", std::process::id());
+
+        let version = runtime
+            .request_property("mpv-version")
+            .expect("mpv-version over fd ipc");
+        assert!(
+            version
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.starts_with("mpv")),
+            "mpv must answer the version property: {version:?}"
+        );
+
+        let media_url = format!("http://127.0.0.1:{port}{media_target}");
+        let subtitle_url = format!("http://127.0.0.1:{port}{subtitle_target}");
+        let media = validate_media(
+            MediaLoadRequest {
+                url: media_url,
+                headers: [
+                    ("Referer".to_owned(), referer.clone()),
+                    ("User-Agent".to_owned(), user_agent.clone()),
+                ]
+                .into_iter()
+                .collect(),
+                audio: None,
+            },
+            policy,
+        )
+        .expect("validate fixture media");
+        runtime
+            .open_media(&media, policy)
+            .expect("load fixture through mpv");
+        runtime
+            .confirm_loaded_tracks(false, true)
+            .expect("confirm video and muxed audio");
+        runtime
+            .command(&[json!("sub-add"), json!(subtitle_url), json!("select")])
+            .expect("attach vtt subtitle");
+        let tracks = runtime
+            .request_property("track-list")
+            .expect("read tracks")
+            .expect("track list");
+        let tracks = TrackSelection::from_value(Some(&tracks)).expect("parse tracks");
+        assert!(
+            tracks.has_selected(TrackKind::Subtitle, Some(true)),
+            "external subtitle must be selected"
+        );
+        runtime
+            .command(&[json!("set_property"), json!("sid"), json!("no")])
+            .expect("disable subtitle");
+        let tracks = runtime
+            .request_property("track-list")
+            .expect("read tracks")
+            .expect("track list");
+        let tracks = TrackSelection::from_value(Some(&tracks)).expect("parse tracks");
+        assert!(
+            !tracks.has_selected(TrackKind::Subtitle, None),
+            "sid=no must deselect every subtitle"
+        );
+        for position in [1.0, 0.5, 1.5, 2.0] {
+            runtime.seek_to(position).expect("seek fixture");
+            // mpv reports `seeking=false` once the decoder has repositioned,
+            // but `time-pos` can lag by a poll or two on a short synthetic
+            // file, so allow a bounded convergence window instead of reading
+            // once.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let observed = loop {
+                let observed = runtime
+                    .request_property("time-pos")
+                    .expect("read position")
+                    .and_then(|value| value.as_f64())
+                    .expect("numeric position");
+                if (observed - position).abs() < 0.25 || Instant::now() >= deadline {
+                    break observed;
+                }
+                thread::sleep(Duration::from_millis(25));
+            };
+            assert!(
+                (observed - position).abs() < 0.25,
+                "seek must land near {position}s, got {observed}"
+            );
+        }
+        runtime
+            .command(&[json!("set_property"), json!("pause"), json!(true)])
+            .expect("pause");
+
+        let report = runtime.stop();
+        assert!(report.exit_confirmed, "mpv must exit: {report:?}");
+        drop(application);
+        drop(fixture);
+        assert!(
+            requests
+                .lock()
+                .expect("fixture request log")
+                .iter()
+                .any(|line| line.contains(&media_target) && line.starts_with("GET ")),
+            "mpv must GET the fixture media"
+        );
+        assert!(
+            requests
+                .lock()
+                .expect("fixture request log")
+                .iter()
+                .any(|line| line.contains(&subtitle_target)),
+            "mpv must fetch the VTT capability"
+        );
     }
 }

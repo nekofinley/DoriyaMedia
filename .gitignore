@@ -26,3 +26,8 @@ node_modules/
 webui/node_modules/
 webui/dist/
 !internal/web/dist/
+# Android client build outputs and local SDK path
+clients/android/local.properties
+clients/android/.gradle/
+clients/android/.kotlin/
+clients/android/**/build/

@@ -83,8 +83,13 @@ if (-not $KeepBuild) {
         ForEach-Object { $targets.Add($_.FullName) }
     }
   }
-  foreach ($rel in 'build', 'app\build', '.gradle', '.kotlin') {
-    Add-Rel "spikes\android-player\$rel"
+  foreach ($app in 'spikes\android-player', 'clients\android') {
+    Add-Rel "$app\build"
+    Add-Rel "$app\.gradle"
+    Add-Rel "$app\.kotlin"
+    foreach ($sub in 'app', 'core\network', 'core\security', 'feature\library') {
+      Add-Rel "$app\$sub\build"
+    }
   }
 }
 

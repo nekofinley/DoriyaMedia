@@ -5,9 +5,10 @@
 - Date: 2026-11-26
 - Scope: Tauri product shell, playback tickets, mpv sidecar, Win32 child
   surface, Tauri commands, Vue native player, and WebView2 startup diagnosis
-- Product status: playback is wired end to end, but mpv is still configured
-  through launch-time environment variables and the WebView2 startup failure
-  is not closed
+- Product status: playback is wired end to end, and WebView2 startup works in
+  this workspace through `run-debug.ps1` (Low executable raised to Medium).
+  mpv is still configured through launch-time environment variables, and
+  packaged/Windows 10/11 startup is unverified
 
 ## 1. Current architecture
 
@@ -130,6 +131,13 @@ The sidecar retains the W0-verified defense-in-depth flags:
 - `--network-timeout=15`
 - Lavf protocol whitelist and redirect cap
 
+The whitelist follows the media policy: strict mode keeps
+`https,tcp,tls,crypto,httpproxy`, while the debug-only loopback policy adds
+`http`. Before this was wired the debug loopback fixture path could never
+load: mpv rejected `http://127.0.0.1/...` even though the Rust URL validator
+allowed it. The request is still gated by the explicit debug policy and a
+loopback host, so a release build never gets `http`.
+
 This is not process-level egress fail-closed. The W0 CONNECT relay is not
 part of the product transport. Because Lavf requires `tcp` for normal HTTPS,
 nested `tcp://` resources can still bypass an HTTP proxy/CONNECT boundary.
@@ -176,36 +184,69 @@ is not inside Vue's stacking context.
 
 Current machine results:
 
-- `cargo test --workspace --locked -- --test-threads=1`: 204 passed
+- `cargo test --workspace --locked -- --test-threads=1`: 205 passed, 1 ignored
+  (the opt-in real-mpv smoke below)
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed
 - `pnpm test` in `webui`: 124 passed
 - `pnpm build` in `webui`: passed
 - `pnpm build:debug` in `clients/windows`: passed
 - `pnpm test` in `clients/windows`: 4 boundary tests passed
 
-The latest debug build was launched outside the Codex shell as a normal user
-process. It kept the app process alive but again created no WebView2 browser
-child. The product profile still contained zero files, and Windows recorded two
-`msedgewebview2.exe 158.0.4370.33` / `msedge.dll +0x34b1d3e` /
-`0x80000003` Application Error events. This reproduces the existing failure; it
-does not change the unresolved WebView2 status below.
+The same debug build now starts a healthy `EBWebView` in the product profile
+when launched through `clients\windows\run-debug.ps1`, which raises the
+Low-labelled executable to Medium integrity first (see §7). Result:
+1 `msedgewebview2.exe` child, 182 files in `EBWebView`, page load
+started/finished, and zero WER 1000 events. Launching the same Low-labelled
+binary directly still produces the empty window described in §7.1.
 
-An independent real-mpv IPC smoke using a locally generated 3-second MP4 and
-VTT was attempted, but the `fd://0` setup timed out. A named-pipe run did
-establish IPC and return `mpv-version`; the full media plus subtitle command
-sequence has not yet completed. No real-mpv `loadfile`/`sub-add`/`sid no`
-acceptance claim is made here.
+An opt-in test now drives the real installed mpv through the production
+`MpvRuntime::spawn_with_policy` path, so the restricted `STARTUPINFOEX`
+handle list, `fd://0` JSON IPC, Job Object membership, and SID/session
+verification all stay in the loop. It serves a Header-checked synthetic MP4
+plus a capability-shaped VTT over loopback HTTP and asserts the ordered
+sequence `loadfile` → `file-loaded` → `sub-add … select` → `sid no` → four
+position-checked seeks → `quit`, ending with no surviving child:
+
+```powershell
+Set-Location clients/windows/src-tauri
+cargo test --locked real_mpv_end_to_end -- --ignored --nocapture
+```
+
+Result on this machine (mpv `v0.41.0-244-gaf9c81fa1`): 6/6 consecutive
+passes, with spawn plus the first `fd://0` acknowledgement taking 2.1-2.3 s
+against the 15 s startup budget. The test does not pass vacuously: changing
+only the injected `Referer` makes the fixture answer `403` and the load fail,
+and removing `http` from the debug whitelist fails the same way. The earlier
+"`fd://0` setup timed out" observation is not reproducible through the
+product runtime; it came from the ad-hoc smoke, not from this path.
 
 These are source, unit, static-contract, and build results. They do not prove
-real-media decoding, HDR, audio-device behavior, mixed-DPI placement, or a
-successful WebView2 startup in the product profile.
+real-media decoding, HDR, audio-device behavior, mixed-DPI placement,
+packaged-installer startup, or Windows 10/11 startup.
 
 ## 7. WebView2 startup investigation
 
-### 7.1 Reproduced failure
+### 7.1 Root cause (closed for local debug builds)
 
-The installed runtime is WebView2 `158.0.4370.33`. Product startup without
-special environment variables still produces:
+The failure was not a WebView2, Chromium-flag, or product-code defect. It was
+an integrity-level mismatch between the executable and the profile directory:
+
+- this workspace is tagged Low integrity
+  (`Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`), so every file under
+  `clients\windows\src-tauri\target\debug\` inherits that label;
+- Windows starts a process at the lower of its token IL and the executable
+  file's IL, so the app started from `target\debug` ran at Low IL — even when
+  launched by Medium-IL `explorer.exe`;
+- the product profile lives under `%LOCALAPPDATA%`, which is Medium IL with
+  no-write-up. A Low-IL process cannot create `EBWebView` there, WebView2
+  fails to initialize the user data directory, and `msedgewebview2.exe`
+  aborts in `msedge.dll +0x34b1d3e` with `0x80000003`.
+
+That combination exactly explains the earlier evidence: the app window
+stayed alive, no browser child appeared, the profile stayed at zero files, and
+the crash signature repeated.
+
+The failure reproduces as:
 
 ```text
 msedgewebview2.exe 158.0.4370.33
@@ -213,54 +254,59 @@ msedge.dll +0x34b1d3e
 exception 0x80000003
 ```
 
+Confirmed by measurement:
+
+| Executable location | Process IL | Profile directory | Result |
+| --- | --- | --- | --- |
+| `target\debug` (Low-labelled) | Low `S-1-16-4096` | product `%LOCALAPPDATA%` | alive, 0 children, no `EBWebView`, WER 1000 |
+| `target\debug`, same exe | Low | any fresh `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%USERPROFILE%`, `C:\Users\Public` dir | alive, 0 children, no `EBWebView` |
+| `target\debug`, same exe | Low | `.tmp\w2-webview2\...` (Low-labelled) | 1 child, `EBWebView` created, page loads |
+| same exe copied to `C:\Users\Public` | Medium `S-1-16-8192` | product `%LOCALAPPDATA%` | 1 child, `EBWebView` created, page loads |
+| `target\debug`, exe raised to Medium with `icacls ... /setintegritylevel M` | Medium | product `%LOCALAPPDATA%` | 1 child, 154–184 files, page loads |
+| same exe, product profile deleted and recreated empty | Medium | product `%LOCALAPPDATA%` | 1 child, fresh `EBWebView`, zero crash events |
+
+Adding `(OI)(CI)L` to a `%LOCALAPPDATA%` directory also makes the Low process
+succeed, which isolates integrity — not the path string, runtime version, or
+`RemoveRedirectionBitmap` — as the variable. Magpie and Clash Nyanpasu both
+run at Medium IL against the installed `158.0.4370.33` runtime, so the
+runtime itself is healthy.
+
+The earlier "`failed to create the WebView2 data directory: Access is denied.
+(os error 5)`" rows were the same bug seen one step earlier: a Low-IL app
+cannot create directories under the Medium-IL `%LOCALAPPDATA%` parent.
+
+### 7.2 Developer workflow
+
+`run-debug.ps1` now checks the executable's mandatory label with `icacls`
+(`Get-Acl` does not expose it) and raises a Low-labelled binary to Medium
+before launching:
+
+```powershell
+.\clients\windows\run-debug.ps1
+```
+
+Any rebuild rewrites the executable and re-inherits `target\debug`'s Low
+label, so the check has to run per launch — that is why it lives in the
+launcher. No `WEBVIEW2_*` environment variable, flag change, or profile move
+is required.
+
+`lib.rs` now logs process integrity at startup and emits an actionable
+warning at Low IL, so this cannot again be mistaken for an empty Vue page:
+
+```text
+[WARN] process integrity is low (WebView2 cannot start; the workspace is tagged Low); expect an empty window until the executable is raised to Medium with `icacls <exe> /setintegritylevel M`
+[INFO] process integrity is medium
+```
+
+`clients\windows\probe-webview2-profile.ps1` starts the debug build against the
+real product profile (or `-DataDirectory`) and reports process/browser
+children, WER 1000 count, `EBWebView`, and file count.
+
 The product WebView2 data path is:
 
 ```text
 %LOCALAPPDATA%\DoriyaMedia\windows-client\WebView2
 ```
-
-After a launch through `explorer.exe` (normal user token, no `WEBVIEW2_*`
-environment variables), the app process stayed alive, but:
-
-- two new events had the same WebView2 signature;
-- no browser child remained;
-- the product profile contained zero files and no `EBWebView`.
-
-This is not closed.
-
-### 7.2 Path matrix evidence
-
-A minimal Tauri 2 probe using the same pinned Tauri/wry versions and no
-environment-variable override was run with explicit data directories:
-
-| Data directory | App | Browser child | WER 1000 | EBWebView |
-| --- | --- | --- | --- | --- |
-| workspace profile | alive | 1 | 0 | present, 165 files |
-| fresh `%LOCALAPPDATA%\tmp-wv2-matrix-short` | setup failed | 0 | 0 | absent |
-| fresh `%LOCALAPPDATA%\DoriyaMedia\windows-client\WebView2-matrix` | setup failed | 0 | 0 | absent |
-| exact product profile | alive | 0 | 2 | absent |
-
-The fresh LocalAppData paths failed before WebView2 creation with:
-
-```text
-failed to create the WebView2 data directory: Access is denied. (os error 5)
-```
-
-The workspace path is writable by the current execution context; the fresh
-LocalAppData paths are not. This is a directory-write/token/policy problem,
-not evidence that another Chromium feature flag will fix the product crash.
-The exact existing product directory is writable enough to reach Chromium but
-still crashes before creating `EBWebView`.
-
-Prior experiments already established:
-
-- copying the runtime or moving the profile to the workspace can succeed;
-- WebView2 runtime 155 also produced the same crash shape;
-- Magpie can use the installed 158 runtime;
-- several Chromium flag sets, including removing
-  `RemoveRedirectionBitmap`, did not isolate the failure.
-
-Do not keep adding flags as the primary fix.
 
 ### 7.3 Configuration
 
@@ -272,31 +318,40 @@ main window from config. On Windows the builder additionally supplies the
 explicit WebView2 data directory; the non-Windows branch still creates a
 window so it cannot silently start with no UI.
 
-The explicit data directory is a diagnostic/configuration choice, not a
-verified fix. Before release:
+The explicit data directory itself was never the bug. It is still a
+diagnostic/configuration choice; nothing here proves that a signed installer
+in a normal Medium-IL location starts healthily, because that artifact does
+not exist yet. Before release:
 
-1. reproduce with a normal interactive user token outside the Codex sandbox;
-2. verify the same exe and runtime can create `EBWebView` in a fresh
-   LocalAppData profile;
-3. compare the exact product directory with a renamed/recreated directory;
-4. inspect EDR/path policy, SACL, token integrity, and redirected profile
-   policy if every LocalAppData path still fails;
-5. only then decide whether the explicit directory stays in production.
+1. build the debug artifact from a checkout that is not Low integrity, or
+   copy the executable to a normal Medium-IL location, and launch it without
+   any special environment variable;
+2. verify `EBWebView` is created in a fresh LocalAppData profile on Windows
+   10 and 11 with the current stable and minimum system WebView2 runtime;
+3. confirm the packaged installer and auto-launch path do not inherit a Low
+   or untrusted label (AppLocker/WDAC, EDR path policy, folder redirection);
+4. only then decide whether the explicit directory stays in production.
 
-If the user environment can start the app and WebView2 but this execution
-context cannot, record that scope explicitly. Do not turn a sandbox-only
-success into a product release claim.
+This closes "product startup cannot create WebView2 in this workspace" for
+debug builds. It does not close Windows 10/11 or packaged-installer
+acceptance.
 
 ## 8. Open risks
 
-- No real mpv playback, real Bilibili/OpenList media, 30-minute playback,
-  HDR, 20 randomized seeks on real media, audio-device switching, or
-  sleep/resume acceptance has been completed.
+- A real mpv sidecar now loads a Header-checked synthetic MP4 and a VTT
+  through the production runtime, but only on loopback `http` with the debug
+  policy, and only for about 3 seconds of content. No real Bilibili/OpenList
+  media, HTTPS CDN source, HLS/DASH, HDR, 30-minute playback, audio-device
+  switching, or sleep/resume acceptance has been completed.
 - Mixed-DPI and multi-monitor placement are not verified.
 - The sidecar is unsigned and only content-hash pinned in this build. An
   Authenticode signer policy and signed version manifest are still required.
 - Process-level egress is not fail-closed.
-- The product WebView2 profile has not produced a healthy `EBWebView`.
+- In this workspace the product WebView2 profile is healthy only when the
+  executable is Medium integrity, which `run-debug.ps1` enforces. A rebuilt
+  binary left directly in Low-labelled `target\debug` reproduces the empty
+  window. Packaged, signed, Windows 10/11 and minimum-runtime startup are
+  still unverified.
 - Surface RPC timeout cannot undo an operation that has already started on
   the main thread; the ticket prevents late queued operations but does not
   cancel a Win32 call already in progress.
