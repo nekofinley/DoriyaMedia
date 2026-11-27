@@ -36,7 +36,60 @@ class PlaybackMediaSourceFactory(
       } catch (failure: IllegalArgumentException) {
         throw PlaybackSourceException(PlaybackFailureCode.INVALID_SOURCE, failure)
       }
-    val stream = validated.muxed
+    val primary = validated.primary
+    val primaryHeaders = sanitizeStream(primary, validated.kind)
+    val mainSources =
+      when (validated.kind) {
+        PlaybackTransportKind.DIRECT_DASH -> {
+          val video = validated.video ?: error("validated direct-dash has no video")
+          val audio = validated.audio ?: error("validated direct-dash has no audio")
+          listOf(
+            createStreamSource(video, validated.kind, sanitizeStream(video, validated.kind)),
+            createStreamSource(audio, validated.kind, sanitizeStream(audio, validated.kind)),
+          )
+        }
+        else ->
+          listOf(
+            createStreamSource(primary, validated.kind, primaryHeaders),
+          )
+      }
+    val subtitles =
+      try {
+        subtitleMappings(validated.subtitles, validated.kind)
+      } catch (failure: PlaybackUrlException) {
+        throw PlaybackSourceException(PlaybackFailureCode.INVALID_SOURCE, failure)
+      }
+    val subtitleParserFactory = DefaultSubtitleParserFactory()
+    val subtitleSources =
+      subtitles.map { subtitle ->
+        val configuration = toSubtitleConfiguration(subtitle)
+        // Every sidecar is anchored to its own origin. Reusing the muxed
+        // client would reject a server-hosted subtitle when direct media lives
+        // on a CDN with a different origin.
+        val subtitleStream =
+          StreamSpec(
+            role = PlaybackStreamRole.SUBTITLE,
+            url = subtitle.url,
+            mime = subtitle.mimeType,
+            headers = primaryHeaders,
+            range = false,
+          )
+        val subtitleFactory =
+          dataSourceFactory(subtitleStream, subtitleTransportKind(validated.kind))
+        createSubtitleSource(subtitleFactory, subtitleParserFactory, configuration)
+      }
+    val sources = mainSources + subtitleSources
+    return if (sources.size == 1) {
+      sources.single()
+    } else {
+      MergingMediaSource(sources.first(), *sources.drop(1).toTypedArray())
+    }
+  }
+
+  private fun sanitizeStream(
+    stream: StreamSpec,
+    kind: PlaybackTransportKind,
+  ): Map<String, String> {
     val headers =
       try {
         PlaybackHeaders.sanitize(stream.headers)
@@ -44,48 +97,30 @@ class PlaybackMediaSourceFactory(
         throw PlaybackSourceException(PlaybackFailureCode.INVALID_SOURCE, failure)
       }
     try {
-      PlaybackUrlPolicy.validate(stream.url, validated.kind)
+      PlaybackUrlPolicy.validate(stream.url, kind)
     } catch (failure: PlaybackUrlException) {
       throw PlaybackSourceException(PlaybackFailureCode.INVALID_SOURCE, failure)
     }
+    return headers
+  }
 
+  private fun createStreamSource(
+    stream: StreamSpec,
+    kind: PlaybackTransportKind,
+    headers: Map<String, String>,
+  ): MediaSource {
     val mediaItem =
       try {
-        buildMediaItem(stream, validated.subtitles, validated.kind)
+        buildMediaItem(stream, emptyList(), kind)
       } catch (failure: PlaybackUrlException) {
         throw PlaybackSourceException(PlaybackFailureCode.INVALID_SOURCE, failure)
       }
-    val subtitles = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
-    val mainItem = mediaItem.buildUpon().setSubtitleConfigurations(emptyList()).build()
-    val mainFactory = dataSourceFactory(stream.copy(headers = headers), validated.kind)
-    val mainSource =
-      if (isHls(stream.mime)) {
-        HlsMediaSource.Factory(mainFactory).createMediaSource(mainItem)
-      } else {
-        DefaultMediaSourceFactory(mainFactory).createMediaSource(mainItem)
-      }
-    if (subtitles.isEmpty()) {
-      return mainSource
+    val factory = dataSourceFactory(stream.copy(headers = headers), kind)
+    return if (isHls(stream.mime)) {
+      HlsMediaSource.Factory(factory).createMediaSource(mediaItem)
+    } else {
+      DefaultMediaSourceFactory(factory).createMediaSource(mediaItem)
     }
-    val subtitleParserFactory = DefaultSubtitleParserFactory()
-    val subtitleSources =
-      subtitles.map { subtitle ->
-        // Every sidecar is anchored to its own origin. Reusing the muxed
-        // client would reject a server-hosted subtitle when direct media lives
-        // on a CDN with a different origin.
-        val subtitleStream =
-          StreamSpec(
-            role = PlaybackStreamRole.SUBTITLE,
-            url = subtitle.uri.toString(),
-            mime = subtitle.mimeType ?: "text/vtt",
-            headers = headers,
-            range = false,
-          )
-        val subtitleFactory =
-          dataSourceFactory(subtitleStream, subtitleTransportKind(validated.kind))
-        createSubtitleSource(subtitleFactory, subtitleParserFactory, subtitle)
-      }
-    return MergingMediaSource(mainSource, *subtitleSources.toTypedArray())
   }
 
   /**
@@ -198,7 +233,10 @@ internal fun subtitleMappings(
  * legitimately live on a LAN host.
  */
 internal fun subtitleTransportKind(kind: PlaybackTransportKind): PlaybackTransportKind =
-  if (kind == PlaybackTransportKind.DIRECT_HTTP) {
+  if (
+    kind == PlaybackTransportKind.DIRECT_HTTP ||
+      kind == PlaybackTransportKind.DIRECT_DASH
+  ) {
     PlaybackTransportKind.SERVER_PROXY
   } else {
     kind

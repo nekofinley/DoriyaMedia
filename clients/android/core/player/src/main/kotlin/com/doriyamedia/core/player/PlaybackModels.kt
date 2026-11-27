@@ -20,6 +20,7 @@ enum class PlaybackFailureCode {
   RECOVERY_EXHAUSTED,
   RETRY_SUPPRESSED,
   UNSUPPORTED_TRANSPORT,
+  FALLBACK_UNAVAILABLE,
   INVALID_SOURCE,
   SOURCE_SETUP_FAILED,
 }
@@ -61,23 +62,63 @@ data class AudioTrackSelection(
 internal data class ValidatedTransport(
   val source: PlaybackTransportSpec,
   val kind: PlaybackTransportKind,
-  val muxed: StreamSpec,
+  val muxed: StreamSpec?,
+  val video: StreamSpec?,
+  val audio: StreamSpec?,
   val subtitles: List<SubtitleSpec>,
-)
+) {
+  val primary: StreamSpec
+    get() = muxed ?: checkNotNull(video)
+}
 
 internal fun PlaybackTransportSpec.validatedForPlayer(): ValidatedTransport {
-  require(kind != PlaybackTransportKind.DIRECT_DASH) {
-    "direct-dash is not supported by the A2 single-stream player"
-  }
   require(streams.isNotEmpty()) { "Playback transport has no stream" }
+
+  if (kind == PlaybackTransportKind.DIRECT_DASH) {
+    require(streams.size == 2) {
+      "direct-dash requires exactly one video and one audio stream"
+    }
+    val video = streams.singleOrNull { it.role == PlaybackStreamRole.VIDEO }
+      ?: throw IllegalArgumentException("direct-dash requires exactly one video stream")
+    val audio = streams.singleOrNull { it.role == PlaybackStreamRole.AUDIO }
+      ?: throw IllegalArgumentException("direct-dash requires exactly one audio stream")
+    require(streams.none { it.role == PlaybackStreamRole.MUXED }) {
+      "direct-dash must not contain a muxed stream"
+    }
+    require(normalizedMime(video.mime) == "video/mp4") {
+      "direct-dash video stream must be video/mp4"
+    }
+    require(normalizedMime(audio.mime) == "audio/mp4") {
+      "direct-dash audio stream must be audio/mp4"
+    }
+    require(!video.range && !audio.range) {
+      "direct-dash streams must not claim range support"
+    }
+    return ValidatedTransport(
+      source = this,
+      kind = kind,
+      muxed = null,
+      video = video,
+      audio = audio,
+      subtitles = subtitles,
+    )
+  }
 
   val muxed = streams.singleOrNull { it.role == PlaybackStreamRole.MUXED }
     ?: throw IllegalArgumentException("Playback transport requires one muxed stream")
+  require(streams.size == 1) {
+    "A single-stream transport must not contain extra streams"
+  }
 
   return ValidatedTransport(
     source = this,
     kind = kind,
     muxed = muxed,
+    video = null,
+    audio = null,
     subtitles = subtitles,
   )
 }
+
+private fun normalizedMime(raw: String): String =
+  raw.substringBefore(';').trim().lowercase()

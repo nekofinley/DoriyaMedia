@@ -8,6 +8,7 @@ pub mod controller;
 pub mod ipc;
 pub mod media;
 pub mod state;
+pub mod system_integration;
 
 use serde_json::{json, Value};
 

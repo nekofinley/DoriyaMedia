@@ -100,6 +100,14 @@ class PlaybackTicketFlow(
     deviceId: String,
     preferredTransports: List<PlaybackTransportKind> = PlaybackTransportKind.SUPPORTED,
   ): AcquiredPlayback {
+    if (PlaybackTransportKind.DIRECT_DASH in preferredTransports &&
+      !capabilities.supportsDashMerge
+    ) {
+      throw PlaybackException(
+        code = "unsupported_media",
+        message = "当前播放器未启用 direct-dash 合流。",
+      )
+    }
     val initial = try {
       api.create(fileId, deviceId, capabilities, preferredTransports)
     } catch (error: ApiException) {
@@ -162,12 +170,7 @@ class PlaybackTicketFlow(
         code = "protocol_error",
         message = "播放票据未包含传输方式。",
       )
-    if (transport.kind == PlaybackTransportKind.DIRECT_DASH) {
-      throw PlaybackException(
-        code = "unsupported_media",
-        message = "当前版本不支持 direct-dash 合流。",
-      )
-    }
+    requireMergeCapability(transport)
     return AcquiredPlayback(
       ticketId = issuance.ticketId,
       transport = transport,
@@ -236,12 +239,7 @@ class PlaybackTicketFlow(
       message = "播放票据未包含传输方式。",
     )
     val checkedTransport: PlaybackTransport = transport
-    if (checkedTransport.kind == PlaybackTransportKind.DIRECT_DASH) {
-      throw PlaybackException(
-        code = "unsupported_media",
-        message = "当前版本不支持 direct-dash 合流。",
-      )
-    }
+    requireMergeCapability(checkedTransport)
     return AcquiredPlayback(
       ticketId = issuance.ticketId,
       transport = checkedTransport,
@@ -341,6 +339,18 @@ class PlaybackTicketFlow(
       cause = error,
     )
   }
+
+  private fun requireMergeCapability(transport: PlaybackTransport) {
+    if (
+      transport.kind == PlaybackTransportKind.DIRECT_DASH &&
+        !capabilities.supportsDashMerge
+    ) {
+      throw PlaybackException(
+        code = "unsupported_media",
+        message = "当前播放器未启用 direct-dash 合流。",
+      )
+    }
+  }
 }
 
 /**
@@ -367,9 +377,10 @@ class PlaybackTransportFallback(
         message = "播放票据身份发生变化，请重新播放。",
       )
     }
-    if (next.transport.kind == failedKind ||
-      next.transport.kind !in current.remainingTransports ||
-      next.transport.kind !in PlaybackTransportKind.SUPPORTED
+    if (
+      next.transport.kind == failedKind ||
+        next.transport.kind !in current.remainingTransports ||
+        !PlaybackTransportPolicy.isAllowedFallback(failedKind, next.transport.kind)
     ) {
       throw PlaybackException(
         code = "protocol_error",

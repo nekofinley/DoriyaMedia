@@ -40,7 +40,7 @@ object PlaybackUrlPolicy {
       throw PlaybackUrlException("Playback URL has an invalid port")
     }
 
-    if (kind == PlaybackTransportKind.DIRECT_HTTP) {
+    if (requiresPublicDns(kind)) {
       PlaybackDns.requirePublicLiteral(uri.host)
     }
     return uri.normalize()
@@ -51,7 +51,8 @@ object PlaybackUrlPolicy {
    * is the only mode with a public-address restriction.
    */
   fun requiresPublicDns(kind: PlaybackTransportKind): Boolean =
-    kind == PlaybackTransportKind.DIRECT_HTTP
+    kind == PlaybackTransportKind.DIRECT_HTTP ||
+      kind == PlaybackTransportKind.DIRECT_DASH
 
   internal fun canonicalOrigin(uri: URI): String {
     require(uri.host != null)

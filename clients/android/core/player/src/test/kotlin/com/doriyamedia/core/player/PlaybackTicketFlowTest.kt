@@ -2,6 +2,7 @@ package com.doriyamedia.core.player
 
 import com.doriyamedia.core.network.ApiException
 import com.doriyamedia.core.network.PlaybackTicketState
+import com.doriyamedia.core.network.PlaybackTransport
 import com.doriyamedia.core.network.PlaybackTransportKind
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -64,6 +65,69 @@ class PlaybackTicketFlowTest {
         ),
       )
     }
+
+  @Test
+  fun directDashIsAcceptedOnlyWhenTheMergeCapabilityIsDeclared() = runTest {
+    val dash =
+      PlaybackTransport(
+        kind = PlaybackTransportKind.DIRECT_DASH,
+        streams =
+          listOf(
+            streamSpec(
+              "https://video.example/video.mp4",
+              com.doriyamedia.core.network.PlaybackStreamRole.VIDEO,
+              mime = "video/mp4",
+              range = false,
+            ),
+            streamSpec(
+              "https://audio.example/audio.mp4",
+              com.doriyamedia.core.network.PlaybackStreamRole.AUDIO,
+              mime = "audio/mp4",
+              range = false,
+            ),
+          ),
+        subtitles = emptyList(),
+      )
+    val enabledApi = FakePlaybackTicketApi().apply {
+      onCreate(issuance(ticket("pt_dash_enabled", PlaybackTicketState.CONSUMING, dash)))
+    }
+    val enabled =
+      PlaybackTicketFlow(
+        enabledApi,
+        capabilities =
+          com.doriyamedia.core.network.PlaybackClientCapabilities(
+            supportsDashMerge = true,
+          ),
+        pollDelayMillis = 1,
+      )
+    val acquired =
+      enabled.acquire(
+        fileId = 123,
+        deviceId = "dev_example_android_0001",
+        preferredTransports =
+          listOf(
+            PlaybackTransportKind.DIRECT_HTTP,
+            PlaybackTransportKind.DIRECT_DASH,
+            PlaybackTransportKind.SERVER_HLS,
+          ),
+      )
+    assertEquals(PlaybackTransportKind.DIRECT_DASH, acquired.transport.kind)
+
+    val disabledApi = FakePlaybackTicketApi().apply {
+      onCreate(issuance(ticket("pt_dash_disabled", PlaybackTicketState.CONSUMING, dash)))
+    }
+    val disabled = PlaybackTicketFlow(disabledApi, pollDelayMillis = 1)
+    val error = assertThrows(PlaybackException::class.java) {
+      kotlinx.coroutines.runBlocking {
+        disabled.acquire(
+          fileId = 123,
+          deviceId = "dev_example_android_0001",
+          preferredTransports = listOf(PlaybackTransportKind.DIRECT_DASH),
+        )
+      }
+    }
+    assertEquals("unsupported_media", error.code)
+  }
     val flow = PlaybackTicketFlow(api, pollDelayMillis = 1)
     val error = assertThrows(PlaybackException::class.java) {
       kotlinx.coroutines.runBlocking { flow.refresh("pt_abcdefgh") }

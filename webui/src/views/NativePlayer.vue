@@ -26,6 +26,10 @@ const ERROR_MESSAGES = Object.freeze({
   player_process_exited: '原生播放器已退出。',
   player_ipc_timeout: '原生播放器没有及时响应。',
   player_stop_failed: STOP_ERROR_MESSAGE,
+  player_media_decode_failed: '媒体解码失败，请重试或返回选择其他版本。',
+  player_media_open_timeout: '媒体打开超时，请检查网络后重试。',
+  player_media_load_failed: '媒体加载失败，请检查网络后重试。',
+  playback_recovery_failed: '系统或网络恢复后未能续播，请点击重试。',
   playback_not_active: '当前没有正在播放的媒体。',
   feature_disabled: '服务器已关闭原生播放功能。',
   ticket_expired: '播放票据已过期，请重试。',
@@ -66,6 +70,8 @@ let hideTimer = null
 let surfaceObserver = null
 let surfaceFrame = null
 let lastSurfaceBounds = ''
+let surfaceForceSync = false
+let surfacePixelRatioQuery = null
 
 const active = computed(() => !TERMINAL_STATES.has(state.value.state))
 const playing = computed(() => active.value && state.value.paused === false)
@@ -486,18 +492,59 @@ async function sendSurfaceBounds(force = false, generation = openGeneration) {
   }
 }
 
-function scheduleSurfaceSync() {
+function scheduleSurfaceSync(force = false) {
   if (surfaceFrame != null || disposed || !openedFileId || surfaceFailure.value) return
+  surfaceForceSync ||= force
   const generation = openGeneration
   const requestFrame = globalThis.requestAnimationFrame
   if (typeof requestFrame === 'function') {
-    surfaceFrame = requestFrame(() => sendSurfaceBounds(false, generation))
+    surfaceFrame = requestFrame(() => {
+      const forced = surfaceForceSync
+      surfaceForceSync = false
+      void sendSurfaceBounds(forced, generation)
+    })
   } else {
     surfaceFrame = globalThis.setTimeout(
-      () => sendSurfaceBounds(false, generation),
+      () => {
+        const forced = surfaceForceSync
+        surfaceForceSync = false
+        void sendSurfaceBounds(forced, generation)
+      },
       16,
     )
   }
+}
+
+function stopPixelRatioWatcher() {
+  if (!surfacePixelRatioQuery) return
+  if (typeof surfacePixelRatioQuery.removeEventListener === 'function') {
+    surfacePixelRatioQuery.removeEventListener('change', onSurfaceViewportChange)
+  } else {
+    surfacePixelRatioQuery.removeListener?.(onSurfaceViewportChange)
+  }
+  surfacePixelRatioQuery = null
+}
+
+function watchPixelRatio() {
+  stopPixelRatioWatcher()
+  if (typeof globalThis.matchMedia !== 'function') return
+  const ratio = surfacePixelRatio()
+  const query = globalThis.matchMedia(`(resolution: ${ratio}dppx)`)
+  if (typeof query.addEventListener === 'function') {
+    query.addEventListener('change', onSurfaceViewportChange)
+  } else {
+    query.addListener?.(onSurfaceViewportChange)
+  }
+  surfacePixelRatioQuery = query
+}
+
+function onSurfaceViewportChange() {
+  watchPixelRatio()
+  scheduleSurfaceSync(true)
+}
+
+function onSurfaceScroll() {
+  scheduleSurfaceSync(true)
 }
 
 async function setFullscreen(value) {
@@ -507,7 +554,9 @@ async function setFullscreen(value) {
     await platform.player.fullscreen(value)
     if (disposed || generation !== openGeneration || failure !== failureEpoch) return
     fullscreen.value = value
-    scheduleSurfaceSync()
+    await nextTick()
+    if (disposed || generation !== openGeneration || failure !== failureEpoch) return
+    scheduleSurfaceSync(true)
   } catch (cause) {
     if (!disposed && generation === openGeneration && failure === failureEpoch) {
       error.value = cause?.message || '切换全屏失败。'
@@ -527,10 +576,13 @@ async function goBack() {
 
 onMounted(() => {
   openCurrentFile()
-  surfaceObserver = new ResizeObserver(scheduleSurfaceSync)
+  surfaceObserver = new ResizeObserver(() => scheduleSurfaceSync(true))
   if (surfaceElement.value) surfaceObserver.observe(surfaceElement.value)
-  globalThis.addEventListener('resize', scheduleSurfaceSync)
-  globalThis.addEventListener('scroll', scheduleSurfaceSync, true)
+  globalThis.addEventListener('resize', onSurfaceViewportChange)
+  globalThis.addEventListener('scroll', onSurfaceScroll, true)
+  globalThis.visualViewport?.addEventListener?.('resize', onSurfaceViewportChange)
+  globalThis.visualViewport?.addEventListener?.('scroll', onSurfaceViewportChange)
+  watchPixelRatio()
   nextTick(scheduleSurfaceSync)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('mousemove', revealControls)
@@ -552,8 +604,11 @@ onBeforeUnmount(() => {
   window.clearTimeout(hideTimer)
   surfaceObserver?.disconnect()
   surfaceObserver = null
-  globalThis.removeEventListener('resize', scheduleSurfaceSync)
-  globalThis.removeEventListener('scroll', scheduleSurfaceSync, true)
+  globalThis.removeEventListener('resize', onSurfaceViewportChange)
+  globalThis.removeEventListener('scroll', onSurfaceScroll, true)
+  globalThis.visualViewport?.removeEventListener?.('resize', onSurfaceViewportChange)
+  globalThis.visualViewport?.removeEventListener?.('scroll', onSurfaceViewportChange)
+  stopPixelRatioWatcher()
   if (surfaceFrame != null && typeof globalThis.cancelAnimationFrame === 'function') {
     globalThis.cancelAnimationFrame(surfaceFrame)
   }

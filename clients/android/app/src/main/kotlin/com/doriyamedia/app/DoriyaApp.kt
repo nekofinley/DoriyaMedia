@@ -5,6 +5,7 @@ import com.doriyamedia.core.network.ApiClient
 import com.doriyamedia.core.network.ServerEndpoint
 import com.doriyamedia.core.security.FileSessionStorage
 import com.doriyamedia.core.security.SessionManager
+import com.doriyamedia.feature.player.PlaybackSessionHost
 
 /**
  * Process-wide wiring. The session manager is created once so a configuration
@@ -15,6 +16,8 @@ class DoriyaApp : Application() {
     private set
   lateinit var session: SessionManager
     private set
+  lateinit var playbackSessionHost: PlaybackSessionHost
+    private set
 
   private var currentEndpoint: ServerEndpoint? = null
   private var currentClient: ApiClient? = null
@@ -22,6 +25,7 @@ class DoriyaApp : Application() {
 
   override fun onCreate() {
     super.onCreate()
+    playbackSessionHost = AndroidPlaybackSessionHost(this)
     settings = AppSettings(this)
     session = SessionManager(
       storage = FileSessionStorage(this),

@@ -21,8 +21,10 @@ pub struct ClientError {
 
 impl ClientError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        crate::diagnostics::record_error_code(&code);
         Self {
-            code: code.into(),
+            code,
             message: message.into(),
             status: None,
             action: None,

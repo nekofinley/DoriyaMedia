@@ -1,0 +1,185 @@
+name: Windows client
+
+# Windows 客户端的构建/检查流水线。
+#
+# 与 ci.yml（Go 服务端）分开跑：这里只关心 clients/windows + webui。
+# 签名相关步骤以 secrets 是否存在为条件——没有证书时流水线仍然完整跑完检查
+# 和 debug 构建，只是不会产出已签名的安装包。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'clients/windows/**'
+      - 'webui/**'
+      - '.github/workflows/client-windows.yml'
+  pull_request:
+    paths:
+      - 'clients/windows/**'
+      - 'webui/**'
+      - '.github/workflows/client-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+
+jobs:
+  windows:
+    name: 构建与测试
+    runs-on: windows-latest
+    # secrets 不能直接出现在 step 的 if 里，先经 job 级 env 中转。
+    env:
+      HAS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 != '' }}
+      HAS_SIGNING_PIN: ${{ secrets.WINDOWS_SIGNING_SHA256 != '' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      # 顺序不能反：setup-node 的 cache: pnpm 需要 pnpm 先存在
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            webui/pnpm-lock.yaml
+            clients/windows/pnpm-lock.yaml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/windows/src-tauri
+
+      - name: Install dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --dir webui install --frozen-lockfile
+          pnpm --dir clients/windows install --frozen-lockfile
+
+      - name: Web UI tests
+        run: pnpm --dir webui test
+
+      - name: Web UI build
+        run: pnpm --dir webui build
+
+      - name: Windows client typecheck
+        run: pnpm --dir clients/windows typecheck
+
+      - name: Windows client script tests
+        run: pnpm --dir clients/windows test
+
+      - name: cargo fmt
+        working-directory: clients/windows/src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        working-directory: clients/windows/src-tauri
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        working-directory: clients/windows/src-tauri
+        run: cargo test --workspace --locked -- --test-threads=1
+
+      - name: Debug build (tauri bundle)
+        run: pnpm --dir clients/windows build:debug
+
+      # 没有证书 secret 时跳过：CI 依然验证“能构建”，只是不产出签名安装包。
+      - name: Sign installer
+        if: ${{ env.HAS_SIGNING_PFX == 'true' }}
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          WINDOWS_SIGNING_SHA256: ${{ secrets.WINDOWS_SIGNING_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem -Path clients/windows/src-tauri/target/debug/bundle/nsis -Filter *.exe |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) { throw '没有找到 debug 安装包' }
+          ./clients/windows/scripts/sign-release.ps1 -Path $installer.FullName `
+            -PfxBase64 $env:WINDOWS_SIGNING_PFX_BASE64 `
+            -PfxPassword $env:WINDOWS_SIGNING_PFX_PASSWORD `
+            -ExpectedSignerSha256 $env:WINDOWS_SIGNING_SHA256
+
+      - name: Verify Authenticode signature
+        if: ${{ env.HAS_SIGNING_PFX == 'true' && env.HAS_SIGNING_PIN == 'true' }}
+        env:
+          WINDOWS_SIGNING_SHA256: ${{ secrets.WINDOWS_SIGNING_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem -Path clients/windows/src-tauri/target/debug/bundle/nsis -Filter *.exe |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          ./clients/windows/scripts/verify-release.ps1 -Path $installer.FullName `
+            -ExpectedSignerSha256 $env:WINDOWS_SIGNING_SHA256
+
+      # 更新清单：只有拿到签名证书且是 tag 构建时才生成。
+      # 生成的 latest.json / latest.json.sig / latest.pubkey.b64 作为 artifact 上传，
+      # 由发布流程人工审核后再替换服务器上的清单（见 docs/w4-release.md 的回滚流程）。
+      - name: Generate update manifest
+        if: ${{ github.ref_type == 'tag' && env.HAS_SIGNING_PFX == 'true' }}
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+          UPDATE_SEQUENCE: ${{ vars.WINDOWS_UPDATE_SEQUENCE }}
+          UPDATE_MINIMUM: ${{ vars.WINDOWS_UPDATE_MINIMUM_VERSION }}
+          UPDATE_REVOKED: ${{ vars.WINDOWS_UPDATE_REVOKED_VERSIONS }}
+          UPDATE_BASE_URL: ${{ vars.WINDOWS_UPDATE_BASE_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content clients/windows/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if (-not $env:UPDATE_SEQUENCE) { throw '缺少仓库变量 WINDOWS_UPDATE_SEQUENCE' }
+          if (-not $env:UPDATE_BASE_URL) { throw '缺少仓库变量 WINDOWS_UPDATE_BASE_URL' }
+          $minimum = if ($env:UPDATE_MINIMUM) { $env:UPDATE_MINIMUM } else { $version }
+          $installer = Get-ChildItem -Path clients/windows/src-tauri/target/debug/bundle/nsis -Filter '*.exe' |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $installer) { throw '没有找到安装包' }
+
+          $pfx = Join-Path $env:RUNNER_TEMP 'update-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
+          try {
+            $revoked = @()
+            if ($env:UPDATE_REVOKED) {
+              $revoked = $env:UPDATE_REVOKED -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+            }
+            ./scripts/publish-windows-update.ps1 -Version $version `
+              -MinimumSupportedVersion $minimum `
+              -Sequence ([long]$env:UPDATE_SEQUENCE) `
+              -InstallerPath $installer.FullName `
+              -InstallerUrl "$($env:UPDATE_BASE_URL.TrimEnd('/'))/$($installer.Name)" `
+              -PfxPath $pfx `
+              -PfxPassword $env:WINDOWS_SIGNING_PFX_PASSWORD `
+              -OutDir clients/windows/src-tauri/target/debug/bundle/nsis/manifest `
+              -RevokedVersions $revoked
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-client-debug
+          path: |
+            clients/windows/src-tauri/target/debug/bundle/nsis/*.exe
+            clients/windows/src-tauri/target/debug/bundle/nsis/manifest/*
+          if-no-files-found: warn

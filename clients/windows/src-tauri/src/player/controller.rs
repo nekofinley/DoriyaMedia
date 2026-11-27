@@ -568,7 +568,7 @@ impl PlaybackSessionService {
                     && is_direct_transport(issued_transport)
                 {
                     if let Some(recovered) = self
-                        .refresh_direct_transport(
+                        .refresh_next_transport(
                             generation,
                             source,
                             access_token,
@@ -769,11 +769,11 @@ impl PlaybackSessionService {
         Some((transport, url.to_owned()))
     }
 
-    /// Refreshes a direct transport ticket at most once. The server advances exactly
+    /// Refreshes a transport ticket at most one step. The server advances exactly
     /// one candidate per ticket refresh; the new transport is validated and
     /// opened here without ever constructing a second ticket.
     #[allow(clippy::too_many_arguments)]
-    async fn refresh_direct_transport(
+    async fn refresh_next_transport(
         &self,
         generation: u64,
         source: &dyn PlaybackTicketSource,
@@ -915,62 +915,138 @@ impl PlaybackSessionService {
         }
     }
 
-    /// Attempts one ticket-preserving fallback after a dual-stream media
-    /// failure. The caller supplies the authenticated ticket source so the
-    /// WebView never needs to see ticket state or transport material.
+    /// Attempts one ticket-preserving fallback after a media failure. The
+    /// caller supplies the authenticated ticket source so the WebView never
+    /// sees ticket state or transport material.
     pub async fn recover_media_failure(
         &self,
         source: &dyn PlaybackTicketSource,
         access_token: &str,
     ) -> Option<PlaybackView> {
+        self.recover_after_interruption_inner(source, access_token)
+            .await
+            .ok()
+    }
+
+    /// Revalidates the ticket and, if the native backend reports a media
+    /// failure, performs the same one-step fallback used by ordinary playback.
+    /// Healthy playback is left running; a terminal ticket stops it and returns
+    /// a sanitized, retryable error to the caller.
+    pub async fn recover_after_system_event(
+        &self,
+        source: &dyn PlaybackTicketSource,
+        access_token: &str,
+    ) -> Result<PlaybackView, ClientError> {
+        self.recover_after_interruption_inner(source, access_token)
+            .await
+    }
+
+    async fn recover_after_interruption_inner(
+        &self,
+        source: &dyn PlaybackTicketSource,
+        access_token: &str,
+    ) -> Result<PlaybackView, ClientError> {
         let _operation = self.operation.lock().await;
-        let (generation, file_id, ticket_id, transport, remaining_transports, resume, features) = {
-            let mut state = self.state.lock().await;
-            let handle = state.current.as_mut()?;
-            if !is_direct_transport(handle.transport) || handle.media_recovery_attempted {
-                return None;
+        let (generation, file_id, ticket_id, transport, remaining_transports, features) = {
+            let state = self.state.lock().await;
+            let Some(handle) = state.current.as_ref() else {
+                return Ok(stopped_view(0));
+            };
+            if handle.media_recovery_attempted {
+                return Err(playback_recovery_failed());
             }
-            handle.media_recovery_attempted = true;
             (
                 handle.generation,
                 handle.file_id,
                 handle.ticket_id.clone(),
                 handle.transport,
                 handle.remaining_transports.clone(),
-                handle.view.position_seconds,
                 handle.features,
             )
         };
-        let recovered = self
-            .refresh_direct_transport(
-                generation,
-                source,
-                access_token,
-                file_id,
-                Some(resume),
-                &ticket_id,
-                transport,
-                &remaining_transports,
-                features,
-            )
+
+        let ticket = source
+            .status(access_token, &ticket_id)
             .await
-            .ok()
-            .flatten()?;
-        let mut state = self.state.lock().await;
-        if !self.is_current_generation(generation) {
-            return None;
+            .map_err(refresh_request_error)?;
+        if ticket.ticket_id != ticket_id {
+            return Err(protocol_error(
+                "The suspension recovery response changed ticket identity.",
+            ));
         }
-        state.current = Some(PlaybackHandle {
-            generation,
-            file_id,
-            view: recovered.view.clone(),
-            transport: recovered.transport,
-            ticket_id: recovered.ticket_id,
-            remaining_transports: recovered.remaining_transports,
-            features,
-            media_recovery_attempted: false,
-        });
-        Some(recovered.view)
+        match ticket.state {
+            PlaybackTicketState::Consuming | PlaybackTicketState::Ready => {}
+            PlaybackTicketState::Expired => return Err(playback_ticket_expired()),
+            PlaybackTicketState::Revoked => {
+                return Err(ClientError::reauth(
+                    "Playback authorization is no longer valid.",
+                ));
+            }
+            PlaybackTicketState::Exhausted => {
+                return Err(ClientError::new(
+                    "playback_transport_exhausted",
+                    "No playback transport remains available for this file.",
+                ));
+            }
+            state => return Err(ticket_state_error(&state)),
+        }
+        self.ensure_generation(generation)?;
+
+        let backend = Arc::clone(&self.backend);
+        let view = tauri::async_runtime::spawn_blocking(move || backend.snapshot())
+            .await
+            .map_err(|_| ClientError::new("player_internal_error", "Playback task failed."))?;
+        if view.media_failed {
+            let resume = view.position_seconds.max(0.0);
+            if next_playback_fallback(transport, &remaining_transports, features).is_none() {
+                return Err(playback_recovery_failed());
+            }
+            {
+                let mut state = self.state.lock().await;
+                let Some(handle) = state.current.as_mut() else {
+                    return Err(playback_not_active());
+                };
+                if handle.generation != generation {
+                    return Err(playback_cancelled());
+                }
+                handle.media_recovery_attempted = true;
+            }
+            let recovered = self
+                .refresh_next_transport(
+                    generation,
+                    source,
+                    access_token,
+                    file_id,
+                    Some(resume),
+                    &ticket_id,
+                    transport,
+                    &remaining_transports,
+                    features,
+                )
+                .await?
+                .ok_or_else(playback_recovery_failed)?;
+            let mut state = self.state.lock().await;
+            if !self.is_current_generation(generation) {
+                return Err(playback_cancelled());
+            }
+            state.current = Some(PlaybackHandle {
+                generation,
+                file_id,
+                view: recovered.view.clone(),
+                transport: recovered.transport,
+                ticket_id: recovered.ticket_id,
+                remaining_transports: recovered.remaining_transports,
+                features,
+                media_recovery_attempted: false,
+            });
+            return Ok(recovered.view);
+        }
+
+        let mut state = self.state.lock().await;
+        if let Some(handle) = state.current.as_mut() {
+            handle.view = view.clone();
+        }
+        Ok(view)
     }
 
     pub async fn stop(&self) -> Result<PlaybackView, ClientError> {
@@ -1427,6 +1503,14 @@ pub fn validate_control(
 
 pub fn playback_not_active() -> ClientError {
     ClientError::new("playback_not_active", "No playback session is active.")
+}
+
+fn playback_recovery_failed() -> ClientError {
+    ClientError::new(
+        "playback_recovery_failed",
+        "Playback could not continue after the system or network recovered.",
+    )
+    .with_action("retry_playback")
 }
 
 fn playback_cancelled() -> ClientError {
@@ -1971,6 +2055,19 @@ mod tests {
             expires_at: "2026-11-26T12:00:00Z".to_owned(),
             media: Some(media()),
             remaining_transports: vec![PlaybackTransportKind::DirectHttp],
+            message: None,
+            failure_code: None,
+        }
+    }
+
+    fn consuming_status() -> PlaybackTicket {
+        PlaybackTicket {
+            ticket_id: "pt_abcdefgh".to_owned(),
+            state: PlaybackTicketState::Consuming,
+            contract_version: 1,
+            expires_at: "2026-11-26T12:00:00Z".to_owned(),
+            media: Some(media()),
+            remaining_transports: Vec::new(),
             message: None,
             failure_code: None,
         }
@@ -3198,7 +3295,7 @@ mod tests {
                 ),
                 issuance_with_remaining(server_hls_transport(), Vec::new()),
             ]),
-            Vec::new(),
+            vec![consuming_status()],
         ));
         let backend = Arc::new(FakeBackend::new());
         let service = PlaybackSessionService::new(backend.clone(), true);
@@ -3214,6 +3311,12 @@ mod tests {
             )
             .await
             .expect("initial direct playback");
+        {
+            let mut view = backend.state.lock().await;
+            view.state = "failed".to_owned();
+            view.paused = true;
+            view.media_failed = true;
+        }
 
         let recovered = service
             .recover_media_failure(tickets.as_ref(), "access")
@@ -3224,6 +3327,133 @@ mod tests {
             .recover_media_failure(tickets.as_ref(), "access")
             .await
             .is_none());
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn system_resume_keeps_healthy_playback_and_only_checks_the_ticket() {
+        let tickets = Arc::new(FakeTickets::new(
+            vec![issuance_with_remaining(
+                direct_http_transport(),
+                vec![PlaybackTransportKind::ServerHls],
+            )],
+            vec![consuming_status()],
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("initial playback");
+
+        let view = service
+            .recover_after_system_event(tickets.as_ref(), "access")
+            .await
+            .expect("healthy playback survives resume");
+
+        assert_eq!(view.file_id, 42);
+        assert_eq!(tickets.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn system_resume_after_media_failure_falls_back_from_the_current_position() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            vec![consuming_status()],
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                Some(9.0),
+            )
+            .await
+            .expect("initial direct playback");
+        {
+            let mut view = backend.state.lock().await;
+            view.state = "failed".to_owned();
+            view.paused = true;
+            view.media_failed = true;
+            view.position_seconds = 44.0;
+        }
+
+        let recovered = service
+            .recover_after_system_event(tickets.as_ref(), "access")
+            .await
+            .expect("resume recovers a failed media session");
+
+        assert_eq!(recovered.file_id, 42);
+        assert_eq!(recovered.position_seconds, 44.0);
+        assert_eq!(recovered.state, "playing");
+        assert_eq!(tickets.status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn server_proxy_media_failure_can_fall_back_to_server_hls() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    server_proxy_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            vec![consuming_status()],
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, false, true),
+                "access",
+                "dev_1",
+                42,
+                Some(17.0),
+            )
+            .await
+            .expect("initial server-proxy playback");
+        {
+            let mut view = backend.state.lock().await;
+            view.state = "failed".to_owned();
+            view.paused = true;
+            view.media_failed = true;
+            view.position_seconds = 31.0;
+        }
+
+        let recovered = service
+            .recover_media_failure(tickets.as_ref(), "access")
+            .await
+            .expect("server hls fallback");
+
+        assert_eq!(recovered.file_id, 42);
+        assert_eq!(recovered.position_seconds, 31.0);
         assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
     }

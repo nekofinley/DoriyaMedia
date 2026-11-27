@@ -74,6 +74,8 @@ internal sealed interface Dest {
 fun DoriyaNavHost(
   app: DoriyaApp,
   openBrowser: (String) -> Unit,
+  onEnterPictureInPicture: (() -> Boolean)? = null,
+  pictureInPicture: Boolean = false,
   finish: () -> Unit,
 ) {
   val appSettings = remember { app.settings }
@@ -295,6 +297,8 @@ fun DoriyaNavHost(
           },
           progressStore = progressStore,
           admittedTransports = playerFlags.allowedTransports(),
+          playbackSessionHost = app.playbackSessionHost,
+          engineDecision = playerFlags.effectiveEngine(),
         )
       }
       PlayerScreen(
@@ -303,6 +307,8 @@ fun DoriyaNavHost(
           dest = current.itemId?.let(Dest::Detail) ?: Dest.Home
         },
         onReauth = { dest = Dest.Login },
+        onEnterPictureInPicture = onEnterPictureInPicture,
+        pictureInPicture = pictureInPicture,
       )
     }
   }

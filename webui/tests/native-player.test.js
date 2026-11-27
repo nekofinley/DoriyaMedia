@@ -292,6 +292,32 @@ describe('W2 native player contract', () => {
     expect(native).toMatch(/generation !== openGeneration/)
   })
 
+  it('re-syncs the native surface after DPI, viewport, and fullscreen changes', () => {
+    const native = source('NativePlayer')
+    const fullscreenStart = native.indexOf('async function setFullscreen(')
+    const fullscreenEnd = native.indexOf('\nfunction toggleFullscreen()', fullscreenStart)
+    const fullscreen = native.slice(fullscreenStart, fullscreenEnd)
+
+    expect(native).toContain("const query = globalThis.matchMedia(`(resolution: ${ratio}dppx)`)")
+    expect(native).toContain("globalThis.addEventListener('resize', onSurfaceViewportChange)")
+    expect(native).toContain(
+      "globalThis.visualViewport?.addEventListener?.('resize', onSurfaceViewportChange)",
+    )
+    expect(native).toContain('surfaceForceSync ||= force')
+    expect(fullscreen).toContain('await nextTick()')
+    expect(fullscreen).toContain('scheduleSurfaceSync(true)')
+  })
+
+  it('offers subtitle selection, off, and unavailable-track feedback', () => {
+    const native = source('NativePlayer')
+
+    expect(native).toContain('v-if="subtitleTracks.length"')
+    expect(native).toContain('<option value="0">关闭字幕</option>')
+    expect(native).toContain(':disabled="Boolean(subtitle.unavailableCode)"')
+    expect(native).toContain("await control('subtitle', target)")
+    expect(native).toContain('playback_recovery_failed:')
+  })
+
   it('keeps the back action from reopening a session that was just stopped', () => {
     const native = source('NativePlayer')
     const backStart = native.indexOf('async function goBack()')

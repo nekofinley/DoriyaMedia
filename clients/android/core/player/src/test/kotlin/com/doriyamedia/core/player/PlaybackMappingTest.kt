@@ -2,6 +2,7 @@ package com.doriyamedia.core.player
 
 import androidx.media3.common.C
 import com.doriyamedia.core.network.PlaybackSubtitle
+import com.doriyamedia.core.network.PlaybackStreamRole
 import com.doriyamedia.core.network.PlaybackTransport
 import com.doriyamedia.core.network.PlaybackTransportKind
 import org.junit.Assert.assertEquals
@@ -173,7 +174,7 @@ class PlaybackMappingTest {
       transport(
         streams = listOf(streamSpec("https://media.example/v.mp4")),
       ).validatedForPlayer()
-    assertEquals("https://media.example/v.mp4", valid.muxed.url)
+    assertEquals("https://media.example/v.mp4", valid.muxed?.url)
 
     val failure =
       runCatching {
@@ -185,6 +186,49 @@ class PlaybackMappingTest {
         ).validatedForPlayer()
       }
     assertTrue(failure.exceptionOrNull() is IllegalArgumentException)
+  }
+
+  @Test
+  fun directDashValidationRequiresOneVideoAndOneAudioWithoutMuxed() {
+    val valid =
+      transport(
+        kind = PlaybackTransportKind.DIRECT_DASH,
+        streams =
+          listOf(
+            streamSpec(
+              "https://video.example/video.mp4",
+              role = PlaybackStreamRole.VIDEO,
+              mime = "video/mp4",
+              range = false,
+            ),
+            streamSpec(
+              "https://audio.example/audio.mp4",
+              role = PlaybackStreamRole.AUDIO,
+              mime = "audio/mp4",
+              range = false,
+            ),
+          ),
+      ).validatedForPlayer()
+    assertEquals(PlaybackStreamRole.VIDEO, valid.video?.role)
+    assertEquals(PlaybackStreamRole.AUDIO, valid.audio?.role)
+    assertEquals("https://video.example/video.mp4", valid.primary.url)
+    assertEquals(null, valid.muxed)
+
+    val missingAudio =
+      runCatching {
+        transport(
+          kind = PlaybackTransportKind.DIRECT_DASH,
+          streams =
+            listOf(
+              streamSpec(
+                "https://video.example/video.mp4",
+                role = PlaybackStreamRole.VIDEO,
+                mime = "video/mp4",
+              ),
+            ),
+        ).validatedForPlayer()
+      }
+    assertTrue(missingAudio.exceptionOrNull() is IllegalArgumentException)
   }
 
   @Test
@@ -224,6 +268,10 @@ class PlaybackMappingTest {
         PlaybackTransportKind.DIRECT_HTTP,
       )
     assertEquals(listOf("lan"), mapped.map { it.id })
+    assertEquals(
+      PlaybackTransportKind.SERVER_PROXY,
+      subtitleTransportKind(PlaybackTransportKind.DIRECT_DASH),
+    )
   }
 
   private fun subtitle(

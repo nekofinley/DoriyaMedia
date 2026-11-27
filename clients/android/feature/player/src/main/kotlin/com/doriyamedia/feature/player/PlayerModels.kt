@@ -22,6 +22,8 @@ data class SubtitleOption(
 
 data class PlayerUiState(
   val phase: PlayerPhase = PlayerPhase.IDLE,
+  val engine: PlaybackEngine = PlaybackEngine.MEDIA3,
+  val engineFallbackReason: String? = null,
   val playing: Boolean = false,
   val positionMs: Long = 0,
   val durationMs: Long = 0,

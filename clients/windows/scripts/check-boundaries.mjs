@@ -27,7 +27,14 @@ const platformContract = await import(
 )
 
 if (config.build?.frontendDist !== '../dist') fail('frontendDist must be ../dist')
-if (config.bundle?.active !== false) fail('W1 must not enable installer bundling yet')
+// W4 起允许打包，但只允许 per-user 的 NSIS 安装包（不产出 MSI / 机器级安装）。
+if (config.bundle?.active !== true) fail('W4 must enable installer bundling')
+if (JSON.stringify(config.bundle?.targets) !== JSON.stringify(['nsis'])) {
+  fail('bundle.targets must be exactly ["nsis"]')
+}
+if (config.bundle?.windows?.nsis?.installMode !== 'currentUser') {
+  fail('NSIS installMode must be currentUser')
+}
 
 const csp = config.app?.security?.csp || ''
 if (!csp.includes("default-src 'self'")) fail('CSP must default to self')

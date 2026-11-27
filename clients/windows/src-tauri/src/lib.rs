@@ -1,6 +1,7 @@
 mod api;
 mod browser;
 mod commands;
+pub mod diagnostics;
 mod dpapi;
 mod error;
 mod manager;
@@ -11,6 +12,7 @@ mod player;
 mod secret;
 mod session;
 mod storage;
+pub mod updater;
 mod url_policy;
 
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
@@ -85,6 +87,8 @@ pub fn run() {
     tauri::Builder::default()
         .setup(move |app| {
             let allow_loopback_http = cfg!(debug_assertions);
+            // W4 system-integration hook: media keys, SMTC, power and network
+            // listeners are initialised by the system-integration owner here.
             #[cfg(windows)]
             {
                 log_integrity_level();
@@ -102,7 +106,11 @@ pub fn run() {
                 let window = tauri::WebviewWindowBuilder::from_config(app, &config)?
                     .data_directory(data_directory)
                     .build()?;
-                app.manage(native_manager(storage, allow_loopback_http, window));
+                let manager = native_manager(storage, allow_loopback_http, window.clone());
+                let system =
+                    player::system_integration::SystemIntegration::install(window, manager.clone());
+                app.manage(manager);
+                app.manage(system);
             }
             #[cfg(not(windows))]
             {
@@ -112,6 +120,7 @@ pub fn run() {
                     })?;
                 tauri::WebviewWindowBuilder::from_config(app, &config)?.build()?;
                 app.manage(native_manager(storage, allow_loopback_http));
+                app.manage(player::system_integration::SystemIntegration::default());
             }
             Ok(())
         })
@@ -162,6 +171,7 @@ pub fn run() {
             commands::w2_player_stop,
             commands::w2_player_surface,
             commands::w2_player_fullscreen,
+            commands::w4_export_diagnostics,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the DoriyaMedia Windows client");
@@ -180,70 +190,16 @@ fn install_stderr_logger() {
 /// `msedge.dll +0x34b1d3e` / `0x80000003`, leaving the app window empty.
 #[cfg(windows)]
 fn log_integrity_level() {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    let Some(integrity) = crate::diagnostics::current_integrity() else {
+        log::warn!("could not read the process integrity level");
+        return;
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    // `TOKEN_MANDATORY_LABEL` contains pointers, so the buffer must be
-    // pointer-aligned; a `[u8; N]` is not.
-    let mut info = [0u64; 8];
-
-    fn describe(rid: u32) -> &'static str {
-        match rid {
-            0x0000 => "untrusted",
-            0x1000 => "low (WebView2 cannot start; the workspace is tagged Low)",
-            0x2000 => "medium",
-            0x2100 => "medium-plus",
-            0x3000 => "high",
-            0x4000 => "system",
-            _ => "unrecognized",
-        }
-    }
-
-    // SAFETY: the buffer is pointer-aligned and large enough for the fixed
-    // `TOKEN_MANDATORY_LABEL`, its length is passed to the API, and the token
-    // handle is closed on every path.
-    unsafe {
-        let mut token: HANDLE = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            log::warn!("could not read the process integrity level");
-            return;
-        }
-        let mut returned = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            info.as_mut_ptr().cast::<c_void>(),
-            std::mem::size_of_val(&info) as u32,
-            &mut returned,
+    if integrity.rid == 0x1000 {
+        log::warn!(
+            "process integrity is low (WebView2 cannot start; the workspace is tagged Low); expect an empty window until the executable is raised to Medium with `icacls <exe> /setintegritylevel M`"
         );
-        CloseHandle(token);
-        if ok == 0 {
-            log::warn!("could not read the process integrity level");
-            return;
-        }
-
-        let label = &*(info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
-        let sid = label.Label.Sid;
-        let count = GetSidSubAuthorityCount(sid);
-        if sid.is_null() || count.is_null() || *count == 0 {
-            return;
-        }
-        let rid = *GetSidSubAuthority(sid, u32::from(*count - 1));
-        if rid == 0x1000 {
-            log::warn!(
-                "process integrity is {}; expect an empty window until the executable is raised to Medium with `icacls <exe> /setintegritylevel M`",
-                describe(rid)
-            );
-        } else {
-            log::info!("process integrity is {}", describe(rid));
-        }
+    } else {
+        log::info!("process integrity is {}", integrity.label);
     }
 }
 

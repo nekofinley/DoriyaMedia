@@ -1,5 +1,6 @@
 use tauri::State;
 
+use crate::diagnostics::DiagnosticsExport;
 use crate::error::ClientResult;
 use crate::manager::ClientManager;
 use crate::models::{
@@ -7,6 +8,7 @@ use crate::models::{
     MeResponse, PlaybackControlCommand, PlaybackView, SessionView, V1Home, V1ItemDetail,
     V1ItemsResponse, V1Library, V1ProgressWriteResponse,
 };
+use crate::player::system_integration::SystemIntegration;
 
 #[tauri::command]
 pub async fn w1_bootstrap(manager: State<'_, ClientManager>) -> ClientResult<BootstrapView> {
@@ -144,28 +146,44 @@ pub async fn w1_logout(manager: State<'_, ClientManager>) -> ClientResult<Logout
 #[tauri::command]
 pub async fn w2_player_open(
     manager: State<'_, ClientManager>,
+    system: State<'_, SystemIntegration>,
     file_id: i64,
 ) -> ClientResult<PlaybackView> {
-    manager.playback_start(file_id).await
+    let view = manager.playback_start(file_id).await?;
+    system.sync_playback(&view);
+    Ok(view)
 }
 
 #[tauri::command]
 pub async fn w2_player_control(
     manager: State<'_, ClientManager>,
+    system: State<'_, SystemIntegration>,
     command: PlaybackControlCommand,
     value: Option<f64>,
 ) -> ClientResult<PlaybackView> {
-    manager.playback_control(command, value).await
+    let view = manager.playback_control(command, value).await?;
+    system.sync_playback(&view);
+    Ok(view)
 }
 
 #[tauri::command]
-pub async fn w2_player_status(manager: State<'_, ClientManager>) -> ClientResult<PlaybackView> {
-    Ok(manager.playback_status().await)
+pub async fn w2_player_status(
+    manager: State<'_, ClientManager>,
+    system: State<'_, SystemIntegration>,
+) -> ClientResult<PlaybackView> {
+    let view = manager.playback_status().await;
+    system.sync_playback(&view);
+    Ok(view)
 }
 
 #[tauri::command]
-pub async fn w2_player_stop(manager: State<'_, ClientManager>) -> ClientResult<PlaybackView> {
-    manager.playback_stop().await
+pub async fn w2_player_stop(
+    manager: State<'_, ClientManager>,
+    system: State<'_, SystemIntegration>,
+) -> ClientResult<PlaybackView> {
+    let view = manager.playback_stop().await?;
+    system.sync_playback(&view);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -185,4 +203,9 @@ pub async fn w2_player_fullscreen(
     fullscreen: bool,
 ) -> ClientResult<()> {
     manager.playback_fullscreen(fullscreen).await
+}
+
+#[tauri::command]
+pub async fn w4_export_diagnostics() -> ClientResult<DiagnosticsExport> {
+    crate::diagnostics::export_default()
 }

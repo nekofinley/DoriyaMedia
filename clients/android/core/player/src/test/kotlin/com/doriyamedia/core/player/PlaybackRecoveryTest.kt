@@ -126,16 +126,48 @@ class PlaybackRecoveryTest {
   }
 
   @Test
-  fun directDashAndBackwardFallbackAreRejected() = runTest {
+  fun directDashFallsBackOnlyToServerHls() = runTest {
+    val hls = transport(PlaybackTransportKind.SERVER_HLS)
+    val refresher = FakeRefresher(hls)
     val dash =
-      PlaybackRecovery(
-        FakeRefresher(transport(PlaybackTransportKind.DIRECT_DASH)),
-      ).onHttpFailure(httpFailure(403), 0, transport())
-    assertEquals(
-      PlaybackFailureCode.UNSUPPORTED_TRANSPORT,
-      (dash as PlaybackRecoveryResult.Failed).code,
-    )
+      PlaybackRecovery(refresher).onHttpFailure(
+        httpFailure(404),
+        0,
+        dashTransport(),
+      )
+    val fallback = dash as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, fallback.transport.kind)
+    assertTrue(fallback.usedFallback)
+    assertEquals(1, refresher.calls)
 
+    val disabled = FakeRefresher(hls)
+    val unavailable =
+      PlaybackRecovery(disabled, serverHlsEnabled = false).onHttpFailure(
+        httpFailure(404),
+        0,
+        dashTransport(),
+      )
+    assertEquals(
+      PlaybackFailureCode.FALLBACK_UNAVAILABLE,
+      (unavailable as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, disabled.calls)
+
+    val proxyRefresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_PROXY))
+    val backward =
+      PlaybackRecovery(proxyRefresher).onHttpFailure(
+        httpFailure(404),
+        0,
+        dashTransport(),
+      )
+    assertEquals(
+      PlaybackFailureCode.RECOVERY_EXHAUSTED,
+      (backward as PlaybackRecoveryResult.Failed).code,
+    )
+  }
+
+  @Test
+  fun backwardFallbackIsRejected() = runTest {
     val backward =
       PlaybackRecovery(
         FakeRefresher(transport(PlaybackTransportKind.DIRECT_HTTP)),
@@ -174,6 +206,22 @@ class PlaybackRecoveryTest {
   }
 
   @Test
+  fun decodeFailureOnDirectDashStillUsesTheServerHlsFallback() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val result =
+      PlaybackRecovery(refresher).onPlaybackError(
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        1_000,
+        dashTransport(),
+      )
+
+    val retry = result as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, retry.transport.kind)
+    assertEquals(1_000, retry.positionMs)
+    assertEquals(1, refresher.calls)
+  }
+
+  @Test
   fun refreshReauthorizationFlagsArePreserved() = runTest {
     val recovery =
       PlaybackRecovery(
@@ -201,6 +249,26 @@ class PlaybackRecoveryTest {
       emptyMap(),
       dataSpecWithoutUri(),
       ByteArray(0),
+    )
+
+  private fun dashTransport() =
+    transport(
+      kind = PlaybackTransportKind.DIRECT_DASH,
+      streams =
+        listOf(
+          streamSpec(
+            "https://video.example/video.mp4",
+            com.doriyamedia.core.network.PlaybackStreamRole.VIDEO,
+            mime = "video/mp4",
+            range = false,
+          ),
+          streamSpec(
+            "https://audio.example/audio.mp4",
+            com.doriyamedia.core.network.PlaybackStreamRole.AUDIO,
+            mime = "audio/mp4",
+            range = false,
+          ),
+        ),
     )
 
   private fun dataSpecWithoutUri(): androidx.media3.datasource.DataSpec {

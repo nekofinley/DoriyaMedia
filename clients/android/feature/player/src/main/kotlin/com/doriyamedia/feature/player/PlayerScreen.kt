@@ -40,9 +40,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -55,6 +52,8 @@ fun PlayerScreen(
   model: PlayerViewModel,
   onBack: () -> Unit,
   onReauth: () -> Unit,
+  onEnterPictureInPicture: (() -> Boolean)? = null,
+  pictureInPicture: Boolean = false,
 ) {
   val state by model.state.collectAsState()
   var dragging by remember { mutableStateOf(false) }
@@ -64,14 +63,15 @@ fun PlayerScreen(
   DisposableEffect(model) {
     onDispose { model.close() }
   }
-  val lifecycleOwner = LocalLifecycleOwner.current
-  DisposableEffect(lifecycleOwner, model) {
-    val observer =
-      LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_STOP) model.pauseForBackground()
-      }
-    lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+
+  if (pictureInPicture) {
+    Box(
+      modifier = Modifier.fillMaxSize().background(Color.Black),
+      contentAlignment = Alignment.Center,
+    ) {
+      PlayerSurface(model = model, modifier = Modifier.fillMaxSize())
+    }
+    return
   }
 
   Column(
@@ -100,6 +100,25 @@ fun PlayerScreen(
         modifier = Modifier.weight(1f),
       )
       state.transport?.let { TransportBadge(it) }
+      if (onEnterPictureInPicture != null) {
+        Text(
+          "画中画",
+          style = MaterialTheme.typography.labelMedium,
+          color = Palette.Text2,
+          modifier = Modifier
+            .clickable { onEnterPictureInPicture() }
+            .padding(4.dp),
+        )
+      }
+    }
+
+    if (state.engineFallbackReason != null) {
+      Text(
+        "兼容内核未接入，当前使用 Media3。",
+        style = MaterialTheme.typography.bodySmall,
+        color = Palette.Warn,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+      )
     }
 
     Box(
@@ -109,18 +128,7 @@ fun PlayerScreen(
         .background(Color.Black),
       contentAlignment = Alignment.Center,
     ) {
-      AndroidView(
-        factory = { context ->
-          PlayerView(context).apply {
-            player = model.player
-            useController = false
-            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-          }
-        },
-        update = { it.player = model.player },
-        modifier = Modifier.fillMaxSize(),
-      )
+      PlayerSurface(model = model, modifier = Modifier.fillMaxSize())
       if (state.phase == PlayerPhase.PREPARING || state.phase == PlayerPhase.BUFFERING) {
         CircularProgressIndicator(
           color = Palette.Brand,
@@ -256,6 +264,22 @@ fun PlayerScreen(
 }
 
 @Composable
+private fun PlayerSurface(model: PlayerViewModel, modifier: Modifier) {
+  AndroidView(
+    factory = { context ->
+      PlayerView(context).apply {
+        player = model.player
+        useController = false
+        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+      }
+    },
+    update = { it.player = model.player },
+    modifier = modifier,
+  )
+}
+
+@Composable
 private fun TrackRow(title: String, content: @Composable () -> Unit) {
   Column(
     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -285,7 +309,7 @@ private fun TransportBadge(kind: PlaybackTransportKind) {
     PlaybackTransportKind.DIRECT_HTTP -> "直连"
     PlaybackTransportKind.SERVER_PROXY -> "代理"
     PlaybackTransportKind.SERVER_HLS -> "HLS"
-    PlaybackTransportKind.DIRECT_DASH -> "不支持"
+    PlaybackTransportKind.DIRECT_DASH -> "双流合流"
   }
   Text(
     label,

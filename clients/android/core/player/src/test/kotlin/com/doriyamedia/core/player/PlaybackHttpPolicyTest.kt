@@ -229,10 +229,13 @@ class PlaybackHttpPolicyTest {
     assertThrows(PlaybackUrlException::class.java) {
       PlaybackUrlPolicy.validate(lan, PlaybackTransportKind.DIRECT_HTTP)
     }
+    assertThrows(PlaybackUrlException::class.java) {
+      PlaybackUrlPolicy.validate(lan, PlaybackTransportKind.DIRECT_DASH)
+    }
   }
 
   @Test
-  fun directDashAndNonMuxedTransportsAreRejectedBySourceFactory() {
+  fun invalidDirectDashAndNonMuxedTransportsAreRejectedBySourceFactory() {
     val factory = PlaybackMediaSourceFactory { _, _ -> throw AssertionError("must not be used") }
     assertThrows(PlaybackSourceException::class.java) {
       factory.create(

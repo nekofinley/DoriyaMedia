@@ -684,6 +684,32 @@ impl ClientManager {
             .unwrap_or(view)
     }
 
+    pub async fn playback_recover_after_system_event(&self) -> crate::models::PlaybackView {
+        let view = self.playback.status().await;
+        if !system_event_recovery_needed(&view) {
+            return view;
+        }
+        let (Ok(api), Ok(token)) = (
+            self.require_api().await,
+            self.session.current_access_token().await,
+        ) else {
+            return view;
+        };
+        match self.playback.recover_after_system_event(&api, &token).await {
+            Ok(next) => next,
+            Err(error) if !view.media_failed && transient_recovery_error(&error) => view,
+            Err(_) => {
+                let _ = self.playback.stop().await;
+                crate::models::PlaybackView {
+                    state: "failed".to_owned(),
+                    paused: true,
+                    error_code: Some("playback_recovery_failed".to_owned()),
+                    ..view
+                }
+            }
+        }
+    }
+
     pub async fn playback_stop(&self) -> ClientResult<crate::models::PlaybackView> {
         self.playback.stop().await
     }
@@ -1093,6 +1119,21 @@ fn is_terminal_device_authorization_error(error: &ClientError) -> bool {
     )
 }
 
+fn system_event_recovery_needed(view: &crate::models::PlaybackView) -> bool {
+    view.state != "stopped"
+}
+
+fn transient_recovery_error(error: &ClientError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "network_unavailable"
+            | "network_timeout"
+            | "server_error"
+            | "internal_error"
+            | "rate_limited"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1107,8 +1148,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        artwork_request_target, artwork_status, parse_version, validate_meta, version_at_least,
-        ClientManager, DeviceTokenTransport, PendingDeviceFlow,
+        artwork_request_target, artwork_status, parse_version, system_event_recovery_needed,
+        transient_recovery_error, validate_meta, version_at_least, ClientManager,
+        DeviceTokenTransport, PendingDeviceFlow,
     };
     use crate::api::DeviceTokenResult;
     use crate::error::{ClientError, ClientResult};
@@ -1250,6 +1292,49 @@ mod tests {
         let mut metadata = meta();
         metadata.features.device_auth_enabled = false;
         assert!(validate_meta(&metadata, "0.1.0").is_err());
+    }
+
+    #[test]
+    fn system_event_recovery_skips_only_stopped_sessions() {
+        let stopped = crate::player::controller::stopped_view(0);
+        assert!(!system_event_recovery_needed(&stopped));
+
+        let mut failed = stopped.clone();
+        failed.state = "failed".to_owned();
+        failed.media_failed = true;
+        assert!(system_event_recovery_needed(&failed));
+
+        let mut playing = stopped;
+        playing.state = "playing".to_owned();
+        assert!(system_event_recovery_needed(&playing));
+    }
+
+    #[test]
+    fn transient_ticket_errors_do_not_stop_healthy_playback() {
+        for code in [
+            "network_unavailable",
+            "network_timeout",
+            "server_error",
+            "internal_error",
+            "rate_limited",
+        ] {
+            assert!(
+                transient_recovery_error(&ClientError::new(code, "temporary")),
+                "{code}"
+            );
+        }
+        for code in [
+            "reauth_required",
+            "playback_ticket_expired",
+            "playback_ticket_revoked",
+            "playback_transport_exhausted",
+            "protocol_error",
+        ] {
+            assert!(
+                !transient_recovery_error(&ClientError::new(code, "terminal")),
+                "{code}"
+            );
+        }
     }
 
     fn test_manager(label: &str) -> (Arc<ClientManager>, ClientStorage, std::path::PathBuf) {

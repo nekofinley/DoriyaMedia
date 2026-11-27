@@ -18,6 +18,9 @@ fun interface TicketRefresher {
  */
 class PlaybackRecovery(
   private val refresher: TicketRefresher,
+  private val allowedTransports: List<PlaybackTransportKind> =
+    PlaybackTransportKind.ORDERED_WITH_DASH_MERGE,
+  private val serverHlsEnabled: Boolean = true,
 ) {
   private val visitedTransports = mutableSetOf<PlaybackTransportKind>()
   private val retriedTransports = mutableSetOf<PlaybackTransportKind>()
@@ -54,6 +57,12 @@ class PlaybackRecovery(
           current = current,
           allowSameTransport = current.kind !in retriedTransports,
         )
+      statusCode != null && current.kind == PlaybackTransportKind.DIRECT_DASH ->
+        recover(
+          positionMs = positionMs,
+          current = current,
+          allowSameTransport = false,
+        )
       statusCode == null && current.kind == PlaybackTransportKind.DIRECT_HTTP ->
         recover(positionMs = positionMs, current = current, allowSameTransport = false)
       else ->
@@ -73,14 +82,17 @@ class PlaybackRecovery(
     // and FILE_NOT_FOUND is not guaranteed to be HTTP 410. Callers that have
     // the underlying exception should use onHttpFailure so the exact
     // InvalidResponseCodeException.responseCode is authoritative.
-    return if (
+    return when {
       current.kind == PlaybackTransportKind.DIRECT_HTTP &&
         current.kind !in retriedTransports &&
-        isDirectTransportError(errorCode)
-    ) {
-      recover(positionMs = positionMs, current = current, allowSameTransport = true)
-    } else {
-      PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
+        isDirectTransportError(errorCode) ->
+        recover(positionMs = positionMs, current = current, allowSameTransport = true)
+      // A merged pair can fail while opening either stream or while
+      // initialising its decoder. Windows treats any such failure as a
+      // direct-dash failure; the single allowed next step is server-HLS.
+      current.kind == PlaybackTransportKind.DIRECT_DASH ->
+        recover(positionMs = positionMs, current = current, allowSameTransport = false)
+      else -> PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
     }
   }
 
@@ -91,11 +103,11 @@ class PlaybackRecovery(
     if (terminal) {
       return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
     }
-    if (current.kind != PlaybackTransportKind.DIRECT_HTTP) {
+    if (
+      current.kind != PlaybackTransportKind.DIRECT_HTTP &&
+        current.kind != PlaybackTransportKind.DIRECT_DASH
+    ) {
       return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
-    }
-    if (PlaybackTransportKind.SERVER_PROXY in visitedTransports) {
-      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
     }
     return recover(positionMs = positionMs, current = current, allowSameTransport = false)
   }
@@ -119,6 +131,22 @@ class PlaybackRecovery(
     }
     visitedTransports += current.kind
 
+    val expectedFallback =
+      PlaybackTransportPolicy.expectedFallback(
+        issued = current.kind,
+        remaining = remainingFor(current),
+        allowed = allowedTransports,
+        serverHlsEnabled = serverHlsEnabled,
+      )
+    val mayRetrySame =
+      allowSameTransport &&
+        current.kind != PlaybackTransportKind.DIRECT_DASH &&
+        current.kind !in retriedTransports
+    if (expectedFallback == null && !mayRetrySame) {
+      terminal = true
+      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.FALLBACK_UNAVAILABLE)
+    }
+
     val refreshed =
       try {
         refresher.refresh()
@@ -138,19 +166,18 @@ class PlaybackRecovery(
         )
       }
 
-    if (refreshed.kind == PlaybackTransportKind.DIRECT_DASH) {
-      terminal = true
-      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.UNSUPPORTED_TRANSPORT)
-    }
-
     if (refreshed.kind == current.kind) {
-      if (!allowSameTransport || current.kind in retriedTransports) {
+      if (!mayRetrySame) {
         terminal = true
         return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
       }
       retriedTransports += current.kind
     } else {
-      if (!advancesFallback(current.kind, refreshed.kind)) {
+      if (
+        expectedFallback == null ||
+          refreshed.kind != expectedFallback ||
+          !PlaybackTransportPolicy.isAllowedFallback(current.kind, refreshed.kind)
+      ) {
         terminal = true
         return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
       }
@@ -174,19 +201,19 @@ class PlaybackRecovery(
     )
   }
 
-  private fun advancesFallback(
-    failed: PlaybackTransportKind,
-    next: PlaybackTransportKind,
-  ): Boolean =
-    when (failed) {
+  /**
+   * PlaybackRecovery cannot see the AcquiredPlayback's advertised remaining
+   * list, so it uses the full graph. The refreshed transport must still equal
+   * the first allowed downstream transport.
+   */
+  private fun remainingFor(current: PlaybackTransportSpec): List<PlaybackTransportKind> =
+    when (current.kind) {
       PlaybackTransportKind.DIRECT_HTTP ->
-        next == PlaybackTransportKind.SERVER_PROXY ||
-          next == PlaybackTransportKind.SERVER_HLS
-      PlaybackTransportKind.SERVER_PROXY ->
-        next == PlaybackTransportKind.SERVER_HLS
-      PlaybackTransportKind.SERVER_HLS -> false
-      PlaybackTransportKind.DIRECT_DASH ->
-        next == PlaybackTransportKind.SERVER_HLS
+        listOf(PlaybackTransportKind.SERVER_PROXY, PlaybackTransportKind.SERVER_HLS)
+      PlaybackTransportKind.DIRECT_DASH,
+      PlaybackTransportKind.SERVER_PROXY,
+      -> listOf(PlaybackTransportKind.SERVER_HLS)
+      PlaybackTransportKind.SERVER_HLS -> emptyList()
     }
 
   private companion object {

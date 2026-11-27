@@ -1,9 +1,11 @@
 package com.doriyamedia.feature.player
 
 import android.app.Application
+import android.app.PendingIntent
 import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -11,6 +13,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.session.MediaSession
+import com.doriyamedia.core.network.PlaybackClientCapabilities
 import com.doriyamedia.core.network.PlaybackTransportKind
 import com.doriyamedia.core.player.AcquiredPlayback
 import com.doriyamedia.core.player.PlaybackErrorInspector
@@ -21,6 +25,7 @@ import com.doriyamedia.core.player.PlaybackMediaSourceFactory
 import com.doriyamedia.core.player.PlaybackTicketApi
 import com.doriyamedia.core.player.PlaybackTicketFlow
 import com.doriyamedia.core.player.PlaybackTrackSelector
+import com.doriyamedia.core.player.PlaybackTransportPolicy
 import com.doriyamedia.core.player.ProgressReporter
 import com.doriyamedia.core.player.ProgressSample
 import com.doriyamedia.core.player.ProgressWriteQueue
@@ -54,12 +59,33 @@ class PlayerViewModel(
   renderersFactory: DefaultRenderersFactory? = null,
   dataSourceFactory: PlaybackDataSourceFactory = PlaybackDataSourceFactory(application),
   private val admittedTransports: List<PlaybackTransportKind> =
-    PlaybackTransportKind.SUPPORTED,
+    PlaybackTransportKind.ORDERED_WITH_DASH_MERGE,
+  private val playbackSessionHost: PlaybackSessionHost? = null,
+  private val engineDecision: PlaybackEngineDecision =
+    PlaybackEngineDecision(
+      engine = PlaybackEngine.MEDIA3,
+      requestedLibMpv = false,
+      fallbackReason = null,
+    ),
 ) : AndroidViewModel(application) {
-  private val _state = MutableStateFlow(PlayerUiState())
+  private val _state =
+    MutableStateFlow(
+      PlayerUiState(
+        engine = engineDecision.engine,
+        engineFallbackReason = engineDecision.fallbackReason,
+      ),
+    )
   val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
-  private val ticketFlow = PlaybackTicketFlow(ticketApi)
+  private val ticketFlow =
+    PlaybackTicketFlow(
+      ticketApi,
+      capabilities =
+        PlaybackClientCapabilities(
+          supportsDashMerge =
+            PlaybackTransportKind.DIRECT_DASH in admittedTransports,
+        ),
+    )
   private val trackSelector = DefaultTrackSelector(application)
   private val trackTools: PlaybackTrackSelector
   private val listener: Player.Listener
@@ -89,16 +115,26 @@ class PlayerViewModel(
   private var lastKnownDurationMs = 0L
 
   val player: ExoPlayer
+  private var mediaSession: MediaSession? = null
 
   init {
     player = ExoPlayer.Builder(application)
       .setTrackSelector(trackSelector)
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(C.USAGE_MEDIA)
+          .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+          .build(),
+        true,
+      )
+      .setHandleAudioBecomingNoisy(true)
       .apply { renderersFactory?.let { this.setRenderersFactory(it) } }
       .build()
       .also { exo ->
         listener = createListener()
         exo.addListener(listener)
         exo.playWhenReady = false
+        mediaSession = attachMediaSession(exo)
       }
     trackTools = PlaybackTrackSelector(player, trackSelector)
     startTicker()
@@ -214,6 +250,11 @@ class PlayerViewModel(
     captureAndPersist(force = true)
     progressWrites.close()
     player.removeListener(listener)
+    mediaSession?.let { session ->
+      runCatching { playbackSessionHost?.detach(session) }
+      session.release()
+    }
+    mediaSession = null
     player.stop()
     player.release()
   }
@@ -284,6 +325,18 @@ class PlayerViewModel(
       return
     }
     if (!recovering && recoverSubtitleOrDisable(error, currentValue)) return
+    if (
+      !recovering &&
+        currentValue.transport.kind == PlaybackTransportKind.DIRECT_DASH &&
+        expectedFallback(currentValue) == null
+    ) {
+      failPlaybackMessage(
+        code = "fallback_unavailable",
+        message = "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。",
+        retryable = true,
+      )
+      return
+    }
     if (recovering || !isRecoverable(error, httpStatus, currentValue)) {
       failPlayback(PlaybackErrorMapper.publicCode(error.errorCode), error)
       return
@@ -368,6 +421,12 @@ class PlayerViewModel(
     current: AcquiredPlayback,
   ): Boolean {
     if (httpStatus == 403 || httpStatus == 410) return true
+    if (current.transport.kind == PlaybackTransportKind.DIRECT_DASH) {
+      // A merged DASH pair can fail in either stream (HTTP, demuxing or
+      // decoding). Windows treats any failed open as a direct-dash failure and
+      // uses the server-HLS fallback, so match that once-only policy here.
+      return expectedFallback(current) != null
+    }
     if (
       current.transport.kind == PlaybackTransportKind.DIRECT_HTTP &&
       (error.errorCodeName.startsWith("ERROR_CODE_IO_") ||
@@ -383,11 +442,18 @@ class PlayerViewModel(
     current: AcquiredPlayback,
     httpStatus: Int?,
   ): AcquiredPlayback? {
+    val expected = expectedFallback(current)
+    if (current.transport.kind == PlaybackTransportKind.DIRECT_DASH && expected == null) {
+      throw TicketPlaybackException(
+        code = "fallback_unavailable",
+        message = "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。",
+      )
+    }
     transportFailures[current.transport.kind] =
       transportFailures.getOrDefault(current.transport.kind, 0) + 1
     return try {
       val refreshed = ticketFlow.refresh(current.ticketId)
-      ensureAdvanced(current, refreshed)
+      ensureAdvanced(current, refreshed, httpStatus)
       refreshed
     } catch (error: TicketPlaybackException) {
       if (error.requestNewTicket && newTicketAttempts < 1) {
@@ -418,6 +484,7 @@ class PlayerViewModel(
   private fun ensureAdvanced(
     previous: AcquiredPlayback,
     next: AcquiredPlayback,
+    httpStatus: Int?,
   ) {
     if (next.ticketId != previous.ticketId) {
       throw TicketPlaybackException(
@@ -425,13 +492,16 @@ class PlayerViewModel(
         message = "播放票据身份发生变化，请重新播放。",
       )
     }
-    if (next.transport.kind == PlaybackTransportKind.DIRECT_DASH) {
-      throw TicketPlaybackException(
-        code = "unsupported_media",
-        message = "当前版本不支持 direct-dash 合流。",
-      )
-    }
     if (next.transport.kind == previous.transport.kind) {
+      if (
+        previous.transport.kind == PlaybackTransportKind.DIRECT_DASH ||
+          (httpStatus != 403 && httpStatus != 410)
+      ) {
+        throw TicketPlaybackException(
+          code = "protocol_error",
+          message = "direct-dash 不能原地刷新，必须回退到 server-HLS。",
+        )
+      }
       if (!retriedSameTransport.add(next.transport.kind)) {
         throw TicketPlaybackException(
           code = "protocol_error",
@@ -439,6 +509,20 @@ class PlayerViewModel(
         )
       }
       return
+    }
+    val expected = expectedFallback(previous)
+    if (
+      expected == null ||
+        next.transport.kind != expected ||
+        !PlaybackTransportPolicy.isAllowedFallback(
+          previous.transport.kind,
+          next.transport.kind,
+        )
+    ) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "回退播放方式没有前进到服务器声明的候选。",
+      )
     }
     if (next.transport.kind !in previous.remainingTransports ||
       next.transport.kind !in allowedTransports()
@@ -464,8 +548,40 @@ class PlayerViewModel(
 
   private fun allowedTransports(): List<PlaybackTransportKind> =
     admittedTransports
-      .filter { it in PlaybackTransportKind.SUPPORTED }
+      .filter { it in PlaybackTransportKind.ORDERED_WITH_DASH_MERGE }
       .distinct()
+
+  private fun expectedFallback(current: AcquiredPlayback): PlaybackTransportKind? =
+    PlaybackTransportPolicy.expectedFallback(
+      issued = current.transport.kind,
+      remaining = current.remainingTransports,
+      allowed = allowedTransports(),
+      serverHlsEnabled = PlaybackTransportKind.SERVER_HLS in allowedTransports(),
+    )
+
+  private fun attachMediaSession(player: ExoPlayer): MediaSession? {
+    val host = playbackSessionHost ?: return null
+    return runCatching {
+      val launchIntent =
+        getApplication<Application>()
+          .packageManager
+          .getLaunchIntentForPackage(getApplication<Application>().packageName)
+      val builder =
+        MediaSession.Builder(getApplication<Application>(), player).apply {
+          if (launchIntent != null) {
+            setSessionActivity(
+              PendingIntent.getActivity(
+                getApplication<Application>(),
+                0,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+              ),
+            )
+          }
+        }
+      builder.build().also(host::attach)
+    }.getOrNull()
+  }
 
   private fun failPlayback(code: String, error: Throwable) {
     val message = when (code) {
@@ -474,6 +590,7 @@ class PlayerViewModel(
       "not_found" -> "媒体文件不存在或授权已过期。"
       "unsupported_media" -> "当前设备无法播放该媒体格式。"
       "source_setup_failed" -> "播放地址无效或服务器返回了不完整的数据。"
+      "fallback_unavailable" -> "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。"
       else -> "播放失败，请稍后重试。"
     }
     failPlaybackMessage(code, message, retryable = true)

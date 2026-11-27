@@ -153,7 +153,13 @@ enum class PlaybackTransportKind {
     }
 
   companion object {
+    /**
+     * Legacy Media3 single-stream transports. direct-dash is additive and is
+     * only advertised when the server flag and client merge capability agree.
+     */
     val SUPPORTED = listOf(DIRECT_HTTP, SERVER_PROXY, SERVER_HLS)
+    val ORDERED_WITH_DASH_MERGE =
+      listOf(DIRECT_HTTP, DIRECT_DASH, SERVER_PROXY, SERVER_HLS)
 
     fun parse(raw: String): PlaybackTransportKind = when (raw) {
       "direct-http" -> DIRECT_HTTP

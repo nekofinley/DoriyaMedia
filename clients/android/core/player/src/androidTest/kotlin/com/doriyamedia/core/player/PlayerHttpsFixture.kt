@@ -15,6 +15,9 @@ internal class PlayerHttpsFixture : AutoCloseable {
     HeldCertificate.Builder()
       .commonName("127.0.0.1")
       .addSubjectAlternativeName("127.0.0.1")
+      .addSubjectAlternativeName("video.example")
+      .addSubjectAlternativeName("audio.example")
+      .addSubjectAlternativeName("media.example")
       .build()
 
   val server: MockWebServer =
