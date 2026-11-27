@@ -508,6 +508,10 @@ pub struct PlaybackView {
     pub subtitles: Vec<PlaybackSubtitleView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle_error_code: Option<String>,
+    /// True when media, not merely a control or subtitle capability, failed.
+    /// The controller uses this to recover a dual-stream session once.
+    #[serde(skip)]
+    pub media_failed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
 }
@@ -636,15 +640,6 @@ pub struct PlaybackTicketIssuance {
     pub message: Option<String>,
     #[serde(default)]
     pub failure_code: Option<PlaybackFailureCode>,
-}
-
-impl PlaybackTicketIssuance {
-    pub fn transport_order(&self) -> impl Iterator<Item = PlaybackTransportKind> + '_ {
-        self.transport
-            .iter()
-            .map(PlaybackTransport::kind)
-            .chain(self.remaining_transports.iter().copied())
-    }
 }
 
 #[allow(dead_code)]

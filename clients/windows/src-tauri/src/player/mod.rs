@@ -15,17 +15,55 @@ use self::ipc::{command_allowed_with_policy, IpcError};
 use self::media::ValidatedMedia;
 
 /// The order in which a runtime must install a media generation. Headers are
-/// always sent, including an empty array, so a previous load cannot leak them
+/// always sent, including empty arrays, so a previous load cannot leak them
 /// into the next URL. Pausing first prevents an audible or visible frame from
 /// the previous generation while the new main and auxiliary tracks attach.
-pub fn load_commands(media: &ValidatedMedia) -> (Value, Value, Value, Option<Value>) {
+///
+/// mpv has one global `http-header-fields` property. The video value is loaded
+/// before `loadfile`; the audio value is installed after the primary
+/// `file-loaded` event and immediately before `audio-add`, and remains in
+/// place because later audio Range requests inherit it too.
+pub fn load_commands(media: &ValidatedMedia) -> LoadCommands {
     let headers = json!(["set_property", "http-header-fields", media.header_fields()]);
     let pause = json!(["set_property", "pause", true]);
     let load = json!(["loadfile", media.url()]);
-    let audio = media
-        .audio()
-        .map(|stream| json!(["audio-add", stream.url(), "select"]));
-    (headers, pause, load, audio)
+    let audio = media.audio().map(|stream| {
+        (
+            json!(["set_property", "http-header-fields", stream.header_fields()]),
+            json!(["audio-add", stream.url(), "select"]),
+        )
+    });
+    LoadCommands {
+        headers,
+        pause,
+        load,
+        audio,
+    }
+}
+
+pub struct LoadCommands {
+    headers: Value,
+    pause: Value,
+    load: Value,
+    audio: Option<(Value, Value)>,
+}
+
+impl LoadCommands {
+    pub fn headers(&self) -> &Value {
+        &self.headers
+    }
+
+    pub fn pause(&self) -> &Value {
+        &self.pause
+    }
+
+    pub fn load(&self) -> &Value {
+        &self.load
+    }
+
+    pub fn audio(&self) -> Option<(&Value, &Value)> {
+        self.audio.as_ref().map(|(headers, audio)| (headers, audio))
+    }
 }
 
 pub fn seek_command(position_seconds: f64) -> Option<Value> {
@@ -48,9 +86,10 @@ impl MediaCommandPlan {
 }
 
 pub fn media_command_plan(media: &ValidatedMedia) -> MediaCommandPlan {
-    let (headers, pause, load, audio) = load_commands(media);
-    let mut commands = vec![headers, pause, load];
-    if let Some(audio) = audio {
+    let plan = load_commands(media);
+    let mut commands = vec![plan.headers.clone(), plan.pause.clone(), plan.load.clone()];
+    if let Some((audio_headers, audio)) = plan.audio {
+        commands.push(audio_headers);
         commands.push(audio);
     }
     MediaCommandPlan { commands }

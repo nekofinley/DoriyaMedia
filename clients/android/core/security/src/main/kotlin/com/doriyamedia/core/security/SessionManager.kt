@@ -74,6 +74,9 @@ class SessionManager(
 
   fun currentServer(): String? = boundServer
 
+  /** The authenticated device id, never the access or refresh token. */
+  fun currentDeviceId(): String? = session?.deviceId
+
   fun clearNotice() {
     notice = null
     publish()

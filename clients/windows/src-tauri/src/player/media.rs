@@ -164,7 +164,6 @@ pub enum MediaError {
     HeaderValueInvalid,
     HeaderTooLarge,
     AudioUrlDuplicate,
-    AudioHeadersMismatch,
 }
 
 impl MediaError {
@@ -183,7 +182,6 @@ impl MediaError {
             Self::HeaderValueInvalid => "header_value_invalid",
             Self::HeaderTooLarge => "header_too_large",
             Self::AudioUrlDuplicate => "media_audio_url_duplicate",
-            Self::AudioHeadersMismatch => "media_audio_headers_mismatch",
         }
     }
 
@@ -202,9 +200,6 @@ impl MediaError {
             Self::HeaderValueInvalid => "A header value is malformed.",
             Self::HeaderTooLarge => "The supplied headers exceed the configured limit.",
             Self::AudioUrlDuplicate => "The audio stream must use a different media URL.",
-            Self::AudioHeadersMismatch => {
-                "Both media streams must use the same allowlisted headers."
-            }
         }
     }
 }
@@ -222,9 +217,6 @@ pub fn validate_media(
     if let Some(audio) = audio.as_ref() {
         if video.url == audio.url {
             return Err(MediaError::AudioUrlDuplicate);
-        }
-        if video.headers != audio.headers {
-            return Err(MediaError::AudioHeadersMismatch);
         }
     }
 
@@ -761,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_distinct_video_and_audio_streams_with_matching_headers() {
+    fn accepts_distinct_video_and_audio_streams_with_separate_headers() {
         let mut request = request(
             "https://media.example.invalid/video.mp4",
             &[("Referer", "https://www.example.invalid/")],
@@ -784,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_audio_url_and_mismatched_headers() {
+    fn accepts_distinct_per_stream_headers_and_rejects_duplicate_audio_url() {
         let url = "https://media.example.invalid/video.mp4";
         let mut duplicate = request(url, &[]);
         duplicate.audio = Some(MediaStreamRequest {
@@ -798,38 +790,19 @@ mod tests {
             MediaError::AudioUrlDuplicate
         );
 
-        let mut mismatched = request(url, &[("User-Agent", "Doriya-Windows/0.1")]);
-        mismatched.audio = Some(MediaStreamRequest {
+        let mut separate = request(url, &[("User-Agent", "Doriya-Windows/0.1")]);
+        separate.audio = Some(MediaStreamRequest {
             url: "https://media.example.invalid/audio.mp4".to_owned(),
             headers: [("User-Agent".to_owned(), "Doriya-Windows/0.2".to_owned())]
                 .into_iter()
                 .collect(),
         });
+        let media =
+            validate_media(separate, MediaPolicy::strict()).expect("distinct stream headers");
         assert_eq!(
-            validate_media(mismatched, MediaPolicy::strict())
-                .err()
-                .expect("mismatched headers must fail"),
-            MediaError::AudioHeadersMismatch
+            media.audio().expect("audio").header_fields(),
+            vec!["User-Agent: Doriya-Windows/0.2".to_owned()]
         );
-    }
-
-    #[test]
-    fn compares_headers_after_canonical_normalization() {
-        let mut request = request(
-            "https://media.example.invalid/video.mp4",
-            &[("Accept", "video/*"), ("user-agent", "Doriya-Windows/0.1")],
-        );
-        request.audio = Some(MediaStreamRequest {
-            url: "https://media.example.invalid/audio.mp4".to_owned(),
-            headers: [
-                ("User-Agent".to_owned(), "Doriya-Windows/0.1".to_owned()),
-                ("accept".to_owned(), "video/*".to_owned()),
-            ]
-            .into_iter()
-            .collect(),
-        });
-
-        assert!(validate_media(request, MediaPolicy::strict()).is_ok());
     }
 
     #[test]

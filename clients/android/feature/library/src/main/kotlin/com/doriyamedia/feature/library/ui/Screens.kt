@@ -64,6 +64,7 @@ import com.doriyamedia.feature.library.UiError
 fun HomeScreen(
   api: LibraryApi,
   onOpenItem: (Long) -> Unit,
+  onPlay: (fileId: Long, itemId: Long, title: String) -> Unit,
   onOpenLibrary: (Library) -> Unit,
   onReauth: () -> Unit,
   onOpenSettings: () -> Unit,
@@ -127,7 +128,11 @@ fun HomeScreen(
                   horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                   items(home.continueWatching, key = { "${it.item.id}:${it.fileId}" }) { row ->
-                    ContinueCard(row, api, onClick = { onOpenItem(row.item.id) })
+                    ContinueCard(
+                      row,
+                      api,
+                      onClick = { onPlay(row.fileId, row.item.id, row.item.name) },
+                    )
                   }
                 }
               }
@@ -452,6 +457,7 @@ fun DetailScreen(
   api: LibraryApi,
   itemId: Long,
   onOpenItem: (Long) -> Unit,
+  onPlay: (fileId: Long, title: String, itemId: Long) -> Unit,
   onReauth: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -474,6 +480,7 @@ fun DetailScreen(
         },
         api = api,
         onOpenItem = onOpenItem,
+        onPlay = onPlay,
         modifier = Modifier.padding(padding),
       )
     }
@@ -486,6 +493,7 @@ private fun DetailContent(
   progressPercent: Double?,
   api: LibraryApi,
   onOpenItem: (Long) -> Unit,
+  onPlay: (fileId: Long, title: String, itemId: Long) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val item = detail.item
@@ -561,7 +569,15 @@ private fun DetailContent(
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           SectionTitle("文件")
-          detail.files.forEach { file -> MediaFileRow(file) }
+          detail.files.forEach { file ->
+            MediaFileRow(file) {
+              onPlay(
+                file.id,
+                file.label.ifEmpty { item.name },
+                item.id,
+              )
+            }
+          }
         }
       }
     }
@@ -583,7 +599,17 @@ private fun DetailContent(
                   .padding(vertical = 4.dp),
               )
               season.episodes.forEach { episode ->
-                EpisodeRow(episode, api) { onOpenItem(episode.id) }
+                val episodeFileId = detail.episodes
+                  .firstOrNull { it.item.id == episode.id }
+                  ?.fileId
+                EpisodeRow(
+                  item = episode,
+                  api = api,
+                  onClick = { onOpenItem(episode.id) },
+                  onPlay = episodeFileId?.let { fileId ->
+                    { onPlay(fileId, episode.name, episode.id) }
+                  },
+                )
               }
             }
           }
@@ -598,7 +624,14 @@ private fun DetailContent(
         ) {
           SectionTitle("剧集")
           detail.episodes.forEach { episode ->
-            EpisodeRow(episode.item, api) { onOpenItem(episode.item.id) }
+            EpisodeRow(
+              item = episode.item,
+              api = api,
+              onClick = { onOpenItem(episode.item.id) },
+              onPlay = episode.fileId?.let { fileId ->
+                { onPlay(fileId, episode.item.name, episode.item.id) }
+              },
+            )
           }
         }
       }
@@ -607,7 +640,12 @@ private fun DetailContent(
 }
 
 @Composable
-private fun EpisodeRow(item: Item, api: LibraryApi, onClick: () -> Unit) {
+private fun EpisodeRow(
+  item: Item,
+  api: LibraryApi,
+  onClick: () -> Unit,
+  onPlay: (() -> Unit)? = null,
+) {
   Row(
     modifier = Modifier
       .fillMaxWidth()
@@ -635,33 +673,54 @@ private fun EpisodeRow(item: Item, api: LibraryApi, onClick: () -> Unit) {
         Text(item.airDate.orEmpty(), style = MaterialTheme.typography.bodySmall, color = Palette.Text3)
       }
     }
+    if (onPlay != null) {
+      Text(
+        "播放",
+        style = MaterialTheme.typography.labelMedium,
+        color = Palette.Brand,
+        modifier = Modifier
+          .clickable(onClick = onPlay)
+          .padding(horizontal = 8.dp, vertical = 6.dp),
+      )
+    }
   }
 }
 
 @Composable
-private fun MediaFileRow(file: MediaFile) {
-  SurfaceCard(modifier = Modifier.fillMaxWidth()) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-      Text(
-        file.label.ifEmpty { "文件 #${file.id}" },
-        style = MaterialTheme.typography.bodyMedium,
-        color = Palette.Text1,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-      )
-      val facts = buildList {
-        add(formatSize(file.size))
-        file.durationSeconds?.let { add(formatDuration(it)) }
-        file.width?.let { width -> file.height?.let { height -> add("${width}×$height") } }
-        file.videoCodec?.let(::add)
-        if (file.audioCodecs.isNotEmpty()) add(file.audioCodecs.joinToString("/"))
-        if (file.subtitleLanguages.isNotEmpty()) add("字幕 ${file.subtitleLanguages.joinToString("/")}")
+private fun MediaFileRow(file: MediaFile, onPlay: () -> Unit) {
+  SurfaceCard(
+    modifier = Modifier.fillMaxWidth().clickable(onClick = onPlay),
+  ) {
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          file.label.ifEmpty { "文件 #${file.id}" },
+          style = MaterialTheme.typography.bodyMedium,
+          color = Palette.Text1,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        val facts = buildList {
+          add(formatSize(file.size))
+          file.durationSeconds?.let { add(formatDuration(it)) }
+          file.width?.let { width -> file.height?.let { height -> add("${width}×$height") } }
+          file.videoCodec?.let(::add)
+          if (file.audioCodecs.isNotEmpty()) add(file.audioCodecs.joinToString("/"))
+          if (file.subtitleLanguages.isNotEmpty()) add("字幕 ${file.subtitleLanguages.joinToString("/")}")
+        }
+        Text(
+          facts.joinToString(" · "),
+          style = MaterialTheme.typography.bodySmall,
+          color = Palette.Text3,
+        )
       }
-      Text(
-        facts.joinToString(" · "),
-        style = MaterialTheme.typography.bodySmall,
-        color = Palette.Text3,
-      )
+      Text("播放", style = MaterialTheme.typography.labelMedium, color = Palette.Brand)
     }
   }
 }

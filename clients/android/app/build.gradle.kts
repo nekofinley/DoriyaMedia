@@ -54,6 +54,7 @@ dependencies {
   implementation(project(":core:network"))
   implementation(project(":core:security"))
   implementation(project(":feature:library"))
+  implementation(project(":feature:player"))
 
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.activity.compose)

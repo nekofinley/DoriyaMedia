@@ -36,6 +36,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.doriyamedia.core.network.ApiException
 import com.doriyamedia.core.network.Library
 import com.doriyamedia.core.network.ServerEndpoint
+import com.doriyamedia.core.player.SessionPlaybackTicketApi
 import com.doriyamedia.core.security.SessionState
 import com.doriyamedia.core.security.SessionView
 import com.doriyamedia.feature.library.DeviceAuthViewModel
@@ -49,6 +50,10 @@ import com.doriyamedia.feature.library.ui.LibrariesScreen
 import com.doriyamedia.feature.library.ui.Palette
 import com.doriyamedia.feature.library.ui.SettingsScreen
 import com.doriyamedia.feature.library.ui.SurfaceCard
+import com.doriyamedia.feature.player.PlayerProgressStore
+import com.doriyamedia.feature.player.PlayerScreen
+import com.doriyamedia.feature.player.PlayerFeatureFlags
+import com.doriyamedia.feature.player.PlayerViewModel
 import kotlinx.coroutines.launch
 
 internal sealed interface Dest {
@@ -58,6 +63,11 @@ internal sealed interface Dest {
   data object Settings : Dest
   data class Browse(val library: Library) : Dest
   data class Detail(val itemId: Long) : Dest
+  data class Player(
+    val fileId: Long,
+    val title: String,
+    val itemId: Long?,
+  ) : Dest
 }
 
 @Composable
@@ -73,6 +83,7 @@ fun DoriyaNavHost(
   val scope = rememberCoroutineScope()
   var sessionView by remember { mutableStateOf(app.session.view()) }
   var upgradeRequired by remember { mutableStateOf<String?>(null) }
+  var playerFlags by remember { mutableStateOf(PlayerFeatureFlags()) }
   var dest by remember { mutableStateOf<Dest>(Dest.Login) }
   var metaCheck by remember { mutableStateOf(0) }
 
@@ -104,6 +115,7 @@ fun DoriyaNavHost(
     )
     return
   }
+  val activeEndpoint = endpoint ?: return
 
   LaunchedEffect(endpoint, metaCheck) {
     val active = endpoint ?: return@LaunchedEffect
@@ -111,6 +123,7 @@ fun DoriyaNavHost(
       val meta = active.let { app.client()?.meta() }
       if (meta == null) return@LaunchedEffect
       val minimum = meta.minimumAndroidVersion
+      playerFlags = PlayerFeatureFlags.from(meta.features)
       if (meta.contractVersion != 1) {
         upgradeRequired = "服务器契约版本 ${meta.contractVersion} 不受支持，请更新客户端。"
       } else if (minimum != null && VersionGate.isBelow(BuildConfig.CLIENT_VERSION, minimum)) {
@@ -121,6 +134,8 @@ fun DoriyaNavHost(
     }
     if (result.isFailure) {
       // A meta failure is not fatal: the auth screen surfaces the real error.
+      // Keep the last known flags rather than re-enabling a remotely stopped
+      // player because of a transient network error.
       upgradeRequired = null
     }
   }
@@ -181,7 +196,7 @@ fun DoriyaNavHost(
       }
       DeviceAuthScreen(
         model = authModel,
-        serverUrl = endpoint.toString(),
+        serverUrl = activeEndpoint.toString(),
         notice = sessionView.notice?.takeIf { it.askReauth }?.message,
         onSuccess = { dest = Dest.Home },
         onCancel = { dest = Dest.Login },
@@ -190,6 +205,13 @@ fun DoriyaNavHost(
     Dest.Home -> HomeScreen(
       api = api,
       onOpenItem = { dest = Dest.Detail(it) },
+      onPlay = { fileId, itemId, title ->
+        if (playerFlags.nativePlayerEnabled) {
+          dest = Dest.Player(fileId = fileId, title = title, itemId = itemId)
+        } else {
+          openBrowser(activeEndpoint.url("/play/$fileId").toString())
+        }
+      },
       onOpenLibrary = { dest = Dest.Browse(it) },
       onReauth = { dest = Dest.Login },
       onOpenSettings = { dest = Dest.Settings },
@@ -203,7 +225,7 @@ fun DoriyaNavHost(
     )
     Dest.Settings -> SettingsScreen(
       api = api,
-      serverUrl = endpoint.toString(),
+      serverUrl = activeEndpoint.toString(),
       appVersion = BuildConfig.CLIENT_VERSION,
       onLogout = {
         app.session.logout()
@@ -230,9 +252,59 @@ fun DoriyaNavHost(
       api = api,
       itemId = current.itemId,
       onOpenItem = { dest = Dest.Detail(it) },
+      onPlay = { fileId, title, itemId ->
+        if (playerFlags.nativePlayerEnabled) {
+          dest = Dest.Player(fileId = fileId, title = title, itemId = itemId)
+        } else {
+          openBrowser(activeEndpoint.url("/play/$fileId").toString())
+        }
+      },
       onReauth = { dest = Dest.Login },
       onBack = { dest = Dest.Home },
     )
+    is Dest.Player -> {
+      if (!playerFlags.nativePlayerEnabled) {
+        LaunchedEffect(current.fileId) {
+          openBrowser(activeEndpoint.url("/play/${current.fileId}").toString())
+          dest = current.itemId?.let { Dest.Detail(it) } ?: Dest.Home
+        }
+        return
+      }
+      val progressStore = remember(api) {
+        object : PlayerProgressStore {
+          override suspend fun read(fileId: Long): Double? =
+            api.progress(fileId).position
+
+          override suspend fun write(
+            fileId: Long,
+            position: Double,
+            duration: Double,
+          ) {
+            api.writeProgress(fileId, position, duration)
+          }
+        }
+      }
+      val playerModel = remember(current.fileId) {
+        PlayerViewModel(
+          application = app,
+          ticketApi = SessionPlaybackTicketApi(app.session),
+          fileId = current.fileId,
+          title = current.title,
+          deviceId = checkNotNull(app.session.currentDeviceId()) {
+            "The authenticated session has no device id."
+          },
+          progressStore = progressStore,
+          admittedTransports = playerFlags.allowedTransports(),
+        )
+      }
+      PlayerScreen(
+        model = playerModel,
+        onBack = {
+          dest = current.itemId?.let(Dest::Detail) ?: Dest.Home
+        },
+        onReauth = { dest = Dest.Login },
+      )
+    }
   }
 }
 

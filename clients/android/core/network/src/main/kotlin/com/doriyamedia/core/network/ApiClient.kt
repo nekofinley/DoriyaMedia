@@ -28,6 +28,8 @@ class ApiClient(
 ) {
   companion object {
     const val CLIENT_VERSION = "0.1.0"
+    private val PLAYBACK_TICKET_ID = Regex("^pt_[A-Za-z0-9_-]{8,96}$")
+    private val PLAYBACK_TICKET_PATH = Regex("^/api/v1/playback/tickets/pt_[A-Za-z0-9_-]{8,96}$")
   }
 
   suspend fun meta(): Meta {
@@ -275,6 +277,71 @@ class ApiClient(
     }
   }
 
+  suspend fun createPlaybackTicket(
+    accessToken: String,
+    fileId: Long,
+    deviceId: String,
+    capabilities: PlaybackClientCapabilities,
+    preferredTransports: List<String>,
+  ): PlaybackTicketResponse {
+    val request = jsonRequest(
+      "/api/v1/playback/tickets",
+      token = accessToken,
+      json = mapOf(
+        "file_id" to fileId,
+        "device_id" to deviceId,
+        "client" to capabilities.toJson(),
+        "preferred_transports" to preferredTransports,
+      ),
+    )
+    val response = execute(request)
+    response.use {
+      if (it.code != 201 && it.code != 202) throw errorFromResponse(it)
+      val location = it.header("Location")?.takeIf { value ->
+        PLAYBACK_TICKET_PATH.matches(value)
+      }
+      val body = Json.parseObject(readJsonBody(it))
+      return PlaybackTicketResponse(
+        issuance = parsePlaybackIssuance(body),
+        retryAfterSeconds = if (it.code == 202) {
+          (it.header("Retry-After")?.toIntOrNull() ?: 5).coerceIn(1, 30)
+        } else null,
+        statusPath = location,
+      )
+    }
+  }
+
+  suspend fun playbackTicketStatus(
+    accessToken: String,
+    ticketId: String,
+  ): PlaybackTicketStatus {
+    require(PLAYBACK_TICKET_ID.matches(ticketId)) { "Invalid playback ticket id." }
+    val body = getJson("/api/v1/playback/tickets/$ticketId", accessToken)
+    return parsePlaybackStatus(body)
+  }
+
+  suspend fun refreshPlaybackTicket(
+    accessToken: String,
+    ticketId: String,
+  ): PlaybackTicketResponse {
+    require(PLAYBACK_TICKET_ID.matches(ticketId)) { "Invalid playback ticket id." }
+    val request = Request.Builder()
+      .url(endpoint.url("/api/v1/playback/tickets/$ticketId/refresh"))
+      .header("Accept", "application/json")
+      .header("Authorization", "Bearer $accessToken")
+      .post(ByteArray(0).toRequestBody(null))
+      .build()
+    val response = execute(request)
+    response.use {
+      if (it.code != 200) throw errorFromResponse(it)
+      return PlaybackTicketResponse(
+        issuance = parsePlaybackIssuance(Json.parseObject(readJsonBody(it))),
+        retryAfterSeconds = null,
+        statusPath = null,
+      )
+    }
+  }
+
   // --- parsing -------------------------------------------------------------
 
   private fun parseStart(body: JsonObject): DeviceAuthorizationStart {
@@ -375,6 +442,118 @@ class ApiClient(
     position = Json.optDouble(obj, "position") ?: 0.0,
     duration = Json.optDouble(obj, "duration") ?: 0.0,
   )
+
+  private fun parsePlaybackIssuance(obj: JsonObject): PlaybackTicketIssuance {
+    val ticketId = Json.requireString(obj, "ticket_id")
+    if (!PLAYBACK_TICKET_ID.matches(ticketId)) throw ProtocolException("Invalid ticket_id.")
+    val contractVersion = Json.optInt(obj, "contract_version")
+      ?: throw ProtocolException("Missing contract_version.")
+    if (contractVersion != 1) throw ProtocolException("Unsupported playback contract.")
+    val state = PlaybackTicketState.parse(Json.requireString(obj, "state"))
+    val transport = Json.optObject(obj, "transport")?.let(::parsePlaybackTransport)
+    if (state == PlaybackTicketState.CONSUMING && transport == null) {
+      throw ProtocolException("A consuming ticket must include a transport.")
+    }
+    if (state != PlaybackTicketState.CONSUMING && transport != null) {
+      throw ProtocolException("Only a consuming ticket may include a transport.")
+    }
+    val remaining = Json.optStringArray(obj, "remaining_transports")
+      ?.map(PlaybackTransportKind::parse)
+      .orEmpty()
+    if (remaining.distinct().size != remaining.size) {
+      throw ProtocolException("Duplicate remaining transports.")
+    }
+    return PlaybackTicketIssuance(
+      ticketId = ticketId,
+      state = state,
+      expiresAt = Json.requireString(obj, "expires_at"),
+      media = Json.optObject(obj, "media")?.let(::parsePlaybackMedia),
+      transport = transport,
+      remainingTransports = remaining,
+      message = Json.optString(obj, "message"),
+      failureCode = Json.optString(obj, "failure_code"),
+    )
+  }
+
+  private fun parsePlaybackStatus(obj: JsonObject): PlaybackTicketStatus {
+    val issued = parsePlaybackIssuance(obj)
+    if (issued.transport != null) throw ProtocolException("Status included a transport.")
+    return PlaybackTicketStatus(
+      ticketId = issued.ticketId,
+      state = issued.state,
+      expiresAt = issued.expiresAt,
+      media = issued.media,
+      remainingTransports = issued.remainingTransports,
+      message = issued.message,
+      failureCode = issued.failureCode,
+    )
+  }
+
+  private fun parsePlaybackTransport(obj: JsonObject): PlaybackTransport {
+    val kind = PlaybackTransportKind.parse(Json.requireString(obj, "kind"))
+    val streams = Json.optArray(obj, "streams").orEmpty().map { stream ->
+      val rawUrl = Json.requireString(stream, "url")
+      if (rawUrl.any { it.isISOControl() || it.isWhitespace() } ||
+        rawUrl.length > 4096
+      ) {
+        throw ProtocolException("Invalid stream URL.")
+      }
+      val rawHeaders = Json.optObject(stream, "headers")
+        ?: throw ProtocolException("Missing stream headers.")
+      val headers = rawHeaders.entrySet().associate { (name, value) ->
+        if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) {
+          throw ProtocolException("Playback headers must be strings.")
+        }
+        name to value.asString
+      }
+      PlaybackStream(
+        role = PlaybackStreamRole.parse(Json.requireString(stream, "role")),
+        url = rawUrl,
+        mime = Json.requireString(stream, "mime"),
+        headers = headers,
+        range = Json.optBoolean(stream, "range")
+          ?: throw ProtocolException("Missing range flag."),
+      )
+    }
+    val subtitles = Json.optArray(obj, "subtitles").orEmpty().map { subtitle ->
+      PlaybackSubtitle(
+        id = Json.requireString(subtitle, "id"),
+        language = Json.requireString(subtitle, "language"),
+        label = Json.requireString(subtitle, "label"),
+        format = Json.requireString(subtitle, "format"),
+        url = Json.optString(subtitle, "url"),
+        isDefault = Json.optBoolean(subtitle, "default") ?: false,
+        forced = Json.optBoolean(subtitle, "forced") ?: false,
+      )
+    }
+    return PlaybackTransport(
+      kind = kind,
+      streams = streams,
+      subtitles = subtitles,
+    )
+  }
+
+  private fun parsePlaybackMedia(obj: JsonObject): PlaybackMediaSummary {
+    val video = Json.optObject(obj, "video")
+      ?: throw ProtocolException("Missing media video.")
+    val audio = Json.optArray(obj, "audio").orEmpty().map { track ->
+      PlaybackAudioTrack(
+        codec = Json.requireString(track, "codec"),
+        channels = Json.optInt(track, "channels") ?: 0,
+        language = Json.optString(track, "language"),
+      )
+    }
+    return PlaybackMediaSummary(
+      container = Json.requireString(obj, "container"),
+      durationSeconds = Json.optDouble(obj, "duration")
+        ?: throw ProtocolException("Missing media duration."),
+      videoCodec = Json.requireString(video, "codec"),
+      width = Json.optInt(video, "width"),
+      height = Json.optInt(video, "height"),
+      bitDepth = Json.optInt(video, "bit_depth"),
+      audio = audio,
+    )
+  }
 
   // --- HTTP ----------------------------------------------------------------
 

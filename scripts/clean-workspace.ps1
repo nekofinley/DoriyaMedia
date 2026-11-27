@@ -87,7 +87,7 @@ if (-not $KeepBuild) {
     Add-Rel "$app\build"
     Add-Rel "$app\.gradle"
     Add-Rel "$app\.kotlin"
-    foreach ($sub in 'app', 'core\network', 'core\security', 'feature\library') {
+    foreach ($sub in 'app', 'core\network', 'core\security', 'core\player', 'feature\library', 'feature\player') {
       Add-Rel "$app\$sub\build"
     }
   }

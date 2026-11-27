@@ -61,6 +61,9 @@ webui/src/platform/tauri.js
   wait within a bounded 90-second probe window, then refresh once.
 - Refresh must retain ticket identity, advance the transport, and avoid
   repeated fallback loops.
+- W3 adds server-gated `direct-dash`; see `docs/w3-direct-dash.md` for its
+  one-step server-HLS fallback, per-stream header switch, and rollback
+  switches.
 - Only the validated `PreparedPlayback` crosses into the backend. URLs,
   headers, capabilities, and ticket state stay on the Rust side.
 
@@ -98,8 +101,13 @@ not be mistaken for process death.
 
 ### 3.3 Media open and tracks
 
-The ordered command plan is headers, `loadfile`, then optional `audio-add`.
-The runtime waits for `file-loaded` within one 30-second media-open deadline.
+The ordered command plan is video headers, `loadfile`, then optional audio
+headers and `audio-add`. The runtime waits for the primary `file-loaded` event
+before switching the global `http-header-fields` property to the audio values
+and sending `audio-add`; this mpv build rejects an auxiliary stream while the
+primary file is still opening. The opened demuxers retain their per-stream
+values across later Range requests. All of this remains within one 30-second
+media-open deadline.
 
 External audio remains fail-closed: after the media is loaded, the selected
 external audio track and expected muxed audio role must be confirmed. If that
@@ -212,13 +220,20 @@ Set-Location clients/windows/src-tauri
 cargo test --locked real_mpv_end_to_end -- --ignored --nocapture
 ```
 
-Result on this machine (mpv `v0.41.0-244-gaf9c81fa1`): 6/6 consecutive
-passes, with spawn plus the first `fd://0` acknowledgement taking 2.1-2.3 s
-against the 15 s startup budget. The test does not pass vacuously: changing
+Result on this machine (mpv `v0.41.0-244-gaf9c81fa1`): the single-stream
+smoke passes, with spawn plus the first `fd://0` acknowledgement taking
+2.1-3.0 s against the 15 s startup budget. The test does not pass vacuously: changing
 only the injected `Referer` makes the fixture answer `403` and the load fail,
 and removing `http` from the debug whitelist fails the same way. The earlier
 "`fd://0` setup timed out" observation is not reproducible through the
 product runtime; it came from the ad-hoc smoke, not from this path.
+
+W3 adds an independent opt-in dual-stream smoke. It sends a synthetic
+video-only MP4 through `loadfile` and a separate audio-only MP4 through
+`audio-add`, verifies each stream receives its own injected headers, attaches
+and disables a VTT subtitle, performs 20 position-checked seeks, and checks a
+missing external audio source fails closed. It passed 3/3 consecutive runs.
+See `docs/w3-direct-dash.md` for the full command and limitations.
 
 These are source, unit, static-contract, and build results. They do not prove
 real-media decoding, HDR, audio-device behavior, mixed-DPI placement,

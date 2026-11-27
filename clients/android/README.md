@@ -1,8 +1,9 @@
-# DoriyaMedia Android client (A1)
+# DoriyaMedia Android client (A1 + A2)
 
 Compose + MVVM Android shell: device authorization, library browsing, item
-detail, season/episode navigation, progress, and server/account settings.
-Native playback belongs to A2 and is deliberately absent here.
+detail, season/episode navigation, Media3 playback, progress reporting, and
+server/account settings. Native playback supports `direct-http`,
+`server-proxy`, and `server-hls`; Android does not yet merge `direct-dash`.
 
 ## Modules
 
@@ -13,7 +14,10 @@ clients/android/
   core/network/     API v1 models, ApiClient, PKCE, stable error mapping
   core/security/    Keystore-wrapped data key, AES-GCM session codec,
                     encrypted file storage, SessionManager refresh state machine
+  core/player/      ticket flow, transport/header policy, OkHttp + Media3 data
+                    source, HLS, subtitles, recovery, and progress writes
   feature/library/  LibraryApi, view models, Compose screens and theme
+  feature/player/   Compose player, controls, server-gated feature flags
 ```
 
 `core:network` has no Android dependency beyond `okhttp`, so its contract tests
@@ -40,6 +44,11 @@ run as plain JVM tests against `protocol/fixtures/*.json` and MockWebServer.
   security config; the release manifest keeps `usesCleartextTraffic=false`.
 - No source URL, ticket, header, cookie or token is logged. API errors are
   branched on the stable `error.code`, not on display messages.
+- Playback source URLs and headers stay in `core:player`; the Compose layer
+  receives only fixed player state and opaque track selections. Remote
+  transports are limited to HTTPS unless the explicit debug loopback policy
+  applies, redirects are constrained, and `direct-dash` is rejected until a
+  dual-source player is implemented.
 
 ## Commands
 
@@ -47,7 +56,8 @@ run as plain JVM tests against `protocol/fixtures/*.json` and MockWebServer.
 Set-Location C:\Users\Administrator\DoriyaMedia\clients\android
 .\gradlew.bat :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
 .\gradlew.bat :core:network:testDebugUnitTest :core:security:testDebugUnitTest
-.\gradlew.bat :feature:library:testDebugUnitTest
+.\gradlew.bat :core:player:testDebugUnitTest :feature:library:testDebugUnitTest
+.\gradlew.bat :feature:player:testDebugUnitTest
 .\gradlew.bat :app:connectedDebugAndroidTest
 ```
 
@@ -66,22 +76,25 @@ credentials and never renders a WebView.
 
 ## Verified on this machine
 
-- JVM: 48 tests pass (API fixtures, PKCE, URL policy, session codec,
-  refresh/reuse/revocation behavior, view models, version gate).
-- Emulator (API 37 x86_64 ATD): 4 instrumented tests pass, including real
-  Android Keystore encrypt/decrypt, missing-key fail-closed, and Custom Tab URL
-  policy.
+- JVM: all module unit tests pass, covering API fixtures, PKCE and URL policy,
+  encrypted session behavior, playback ticket/recovery/header policy, progress
+  queues, player feature gates, and view models.
+- `:app:lintDebug` passes for the integrated A1 + A2 app.
+- Earlier A1 emulator run (API 37 x86_64 ATD): 4 instrumented tests passed,
+  including real Android Keystore encrypt/decrypt and Custom Tab URL policy.
 - Manual flow against a local server: setup → connect → authorize in a browser
   → Home → Settings (device list) → revoke → back to authorization. Session
   survives a process restart.
-- `:app:lintDebug` reports 0 errors (dependency-version and launcher-icon
-  advisories only).
 
 ## Not verified
 
 - Android 9/12/14 physical devices, Wi-Fi/5G switching, real server TLS and
   real media libraries.
-- Progress write is implemented and unit-tested at the API layer, but no
-  playback exists yet, so no end-to-end progress sync happens in A1.
+- The A2 Media3 HTTPS/HLS/header/redirect/subtitle instrumented tests were not
+  rerun after the latest changes because no Android device was attached; JVM
+  tests and lint do not replace device acceptance.
+- Progress writes and playback recovery are implemented and unit-tested, but
+  long-session progress sync, real CDN expiry, and audio/video drift are not
+  verified.
 - The API 37 ATD screenshots render black (known ATD compositor limitation);
   screens were verified through the accessibility tree instead.

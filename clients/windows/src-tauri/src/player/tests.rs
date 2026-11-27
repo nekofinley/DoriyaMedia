@@ -78,22 +78,82 @@ fn media_and_ipc_contracts_agree_on_header_and_url_boundaries() {
         "http-header-fields",
         []
     ])));
+    let commands = crate::player::load_commands(&media);
     assert_eq!(
-        crate::player::load_commands(&media),
-        (
+        commands.headers(),
+        &json!([
+            "set_property",
+            "http-header-fields",
+            [
+                "Referer: https://www.example.invalid/watch",
+                "User-Agent: Doriya-Windows/0.1"
+            ]
+        ])
+    );
+    assert_eq!(commands.pause(), &json!(["set_property", "pause", true]));
+    assert_eq!(commands.load(), &json!(["loadfile", media.url()]));
+    assert!(commands.audio().is_none());
+    let dual = MediaLoadRequest {
+        url: "https://media.example.invalid/video.mp4".to_owned(),
+        headers: [(
+            "Referer".to_owned(),
+            "https://video.example.invalid/".to_owned(),
+        )]
+        .into_iter()
+        .collect(),
+        audio: Some(MediaStreamRequest {
+            url: "https://media.example.invalid/audio.mp4".to_owned(),
+            headers: [(
+                "Referer".to_owned(),
+                "https://audio.example.invalid/".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        }),
+    };
+    let dual = validate_media(dual, MediaPolicy::strict()).expect("dual media");
+    let dual_commands = crate::player::load_commands(&dual);
+    let (audio_headers, audio) = dual_commands.audio().expect("audio commands");
+    assert_eq!(
+        audio_headers,
+        &json!([
+            "set_property",
+            "http-header-fields",
+            ["Referer: https://audio.example.invalid/"]
+        ])
+    );
+    assert_eq!(
+        audio,
+        &json!([
+            "audio-add",
+            "https://media.example.invalid/audio.mp4",
+            "select"
+        ])
+    );
+    assert_eq!(
+        crate::player::media_command_plan(&dual).commands(),
+        &[
             json!([
                 "set_property",
                 "http-header-fields",
-                [
-                    "Referer: https://www.example.invalid/watch",
-                    "User-Agent: Doriya-Windows/0.1"
-                ]
+                ["Referer: https://video.example.invalid/"]
             ]),
             json!(["set_property", "pause", true]),
-            json!(["loadfile", media.url()]),
-            None,
-        )
+            json!(["loadfile", "https://media.example.invalid/video.mp4"]),
+            json!([
+                "set_property",
+                "http-header-fields",
+                ["Referer: https://audio.example.invalid/"]
+            ]),
+            json!([
+                "audio-add",
+                "https://media.example.invalid/audio.mp4",
+                "select"
+            ]),
+        ]
     );
+    crate::player::media_commands_allowed(&dual, MediaPolicy::strict())
+        .expect("distinct per-stream headers are allowed");
     crate::player::media_commands_allowed(&media, MediaPolicy::strict())
         .expect("validated media commands");
     assert_eq!(

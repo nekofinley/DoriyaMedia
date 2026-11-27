@@ -164,6 +164,133 @@ class ApiClientTest {
   }
 
   @Test
+  fun playbackTicketCreate201ParsesDirectTransportAndSendsAndroidCapabilities() = runTest {
+    server.enqueue(
+      json(FIXTURES.getValue("ticket-direct-http.json")).setResponseCode(201),
+    )
+    val response =
+      client.createPlaybackTicket(
+        accessToken = "t".repeat(32),
+        fileId = 123,
+        deviceId = "dev_example_android_0001",
+        capabilities = PlaybackClientCapabilities(supportsDashMerge = false),
+        preferredTransports = PlaybackTransportKind.SUPPORTED.map { it.wireName },
+      )
+
+    assertEquals("pt_example_direct_http", response.issuance.ticketId)
+    assertEquals(PlaybackTicketState.CONSUMING, response.issuance.state)
+    assertEquals(PlaybackTransportKind.DIRECT_HTTP, response.issuance.transport?.kind)
+    assertEquals(
+      listOf(PlaybackTransportKind.SERVER_PROXY, PlaybackTransportKind.SERVER_HLS),
+      response.issuance.remainingTransports,
+    )
+    val subtitles = response.issuance.transport?.subtitles.orEmpty()
+    assertEquals(listOf("sub_61", "sub_62"), subtitles.map { it.id })
+    assertEquals("vtt", subtitles.first().format)
+    assertNull(subtitles.last().url)
+
+    val request = server.takeRequest()
+    assertEquals("POST", request.method)
+    assertEquals("/api/v1/playback/tickets", request.path)
+    assertEquals("Bearer ${"t".repeat(32)}", request.getHeader("Authorization"))
+    val body = request.body.readUtf8()
+    assertTrue(body.contains("\"file_id\":123"))
+    assertTrue(body.contains("\"device_id\":\"dev_example_android_0001\""))
+    assertTrue(body.contains("\"platform\":\"android\""))
+    assertTrue(body.contains("\"engine\":\"media3\""))
+    assertTrue(body.contains("\"supports_dash_merge\":false"))
+    assertTrue(body.contains("\"preferred_transports\":[\"direct-http\",\"server-proxy\",\"server-hls\"]"))
+  }
+
+  @Test
+  fun playbackTicketCreate202RequiresStatusPollingAndHonorsRetryAfter() = runTest {
+    server.enqueue(
+      json(FIXTURES.getValue("ticket-probing.json"))
+        .setResponseCode(202)
+        .setHeader("Retry-After", "9")
+        .setHeader("Location", "/api/v1/playback/tickets/pt_example_probing"),
+    )
+    val response =
+      client.createPlaybackTicket(
+        "t".repeat(32),
+        123,
+        "dev_example_android_0001",
+        PlaybackClientCapabilities(),
+        listOf("direct-http"),
+      )
+
+    assertEquals(PlaybackTicketState.PROBING, response.issuance.state)
+    assertNull(response.issuance.transport)
+    assertEquals(9, response.retryAfterSeconds)
+    assertEquals("/api/v1/playback/tickets/pt_example_probing", response.statusPath)
+  }
+
+  @Test
+  fun playbackStatusIsGetOnlyAndRejectsLeakedTransportMaterial() = runTest {
+    server.enqueue(json(FIXTURES.getValue("ticket-ready.json")))
+    val status = client.playbackTicketStatus("t".repeat(32), "pt_example_ready")
+
+    assertEquals(PlaybackTicketState.READY, status.state)
+    assertEquals(1440.0, status.media?.durationSeconds ?: 0.0, 0.0001)
+    assertEquals(PlaybackTransportKind.SUPPORTED, status.remainingTransports)
+    val request = server.takeRequest()
+    assertEquals("GET", request.method)
+    assertEquals("/api/v1/playback/tickets/pt_example_ready", request.path)
+    assertEquals("Bearer ${"t".repeat(32)}", request.getHeader("Authorization"))
+
+    server.enqueue(json(FIXTURES.getValue("ticket-direct-http.json")))
+    assertThrows(ProtocolException::class.java) {
+      kotlinx.coroutines.runBlocking {
+        client.playbackTicketStatus("t".repeat(32), "pt_example_direct_http")
+      }
+    }
+  }
+
+  @Test
+  fun playbackRefreshUsesEmptyPostAndParsesTheNextOneTimeTransport() = runTest {
+    server.enqueue(json(FIXTURES.getValue("ticket-server-proxy.json")))
+    val response = client.refreshPlaybackTicket("t".repeat(32), "pt_example_server_proxy")
+
+    assertEquals("pt_example_server_proxy", response.issuance.ticketId)
+    assertEquals(PlaybackTransportKind.SERVER_PROXY, response.issuance.transport?.kind)
+    val request = server.takeRequest()
+    assertEquals("POST", request.method)
+    assertEquals("/api/v1/playback/tickets/pt_example_server_proxy/refresh", request.path)
+    assertEquals(0L, request.bodySize)
+    assertNull(request.getHeader("Content-Type"))
+    assertEquals("Bearer ${"t".repeat(32)}", request.getHeader("Authorization"))
+  }
+
+  @Test
+  fun playbackTicketErrorsPreserveStatusAndActionDetails() = runTest {
+    data class Case(
+      val fixture: String,
+      val status: Int,
+      val code: String,
+      val action: String,
+    )
+
+    val cases =
+      listOf(
+        Case("error-ticket-revoked.json", 403, "forbidden", "reauthorize"),
+        Case("error-ticket-expired.json", 410, "ticket_expired", "request_new_ticket"),
+        Case("error-ticket-probing.json", 409, "invalid_request", "status"),
+      )
+    cases.forEach { case ->
+      server.enqueue(
+        json(FIXTURES.getValue(case.fixture)).setResponseCode(case.status),
+      )
+      val error =
+        suspendThrows {
+          client.refreshPlaybackTicket("t".repeat(32), "pt_example_refresh")
+        }
+      assertEquals(case.status, error.httpStatus)
+      assertEquals(case.code, error.code)
+      assertEquals(case.action, error.details["action"])
+    }
+  }
+
+  @Test
   fun oversizedJsonIsRejected() {
     server.enqueue(
       MockResponse()
@@ -203,10 +330,18 @@ class ApiClientTest {
       "v1-progress-list.json",
       "v1-progress-write-request.json",
       "v1-progress-write-response.json",
+      "ticket-direct-http.json",
+      "ticket-probing.json",
+      "ticket-ready.json",
+      "ticket-server-proxy.json",
+      "ticket-consuming-status.json",
       "device-auth-start.json",
       "device-auth-token.json",
       "device-auth-token-pending.json",
       "error-device-revoked.json",
+      "error-ticket-expired.json",
+      "error-ticket-probing.json",
+      "error-ticket-revoked.json",
       "error-rate-limited.json",
     ).associateWith { name ->
       fixtureFile(name).readText()

@@ -639,11 +639,18 @@ impl ClientManager {
             Err(_) => None,
         };
         let probe = ApiCapabilityProbe { api: api.clone() };
+        let features = crate::player::controller::PlaybackFeatures::new(
+            meta.features.direct_http_enabled,
+            meta.features.server_proxy_v1_enabled,
+            meta.features.direct_dash_enabled,
+            meta.features.server_hls_v1_enabled,
+        );
         self.playback
             .start_reserved_with_capability_probe(
                 generation,
                 &api,
                 &probe,
+                features,
                 &token,
                 &device_id,
                 file_id,
@@ -661,7 +668,20 @@ impl ClientManager {
     }
 
     pub async fn playback_status(&self) -> crate::models::PlaybackView {
-        self.playback.status().await
+        let view = self.playback.status().await;
+        if !view.media_failed {
+            return view;
+        }
+        let (Ok(api), Ok(token)) = (
+            self.require_api().await,
+            self.session.current_access_token().await,
+        ) else {
+            return view;
+        };
+        self.playback
+            .recover_media_failure(&api, &token)
+            .await
+            .unwrap_or(view)
     }
 
     pub async fn playback_stop(&self) -> ClientResult<crate::models::PlaybackView> {

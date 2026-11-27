@@ -44,4 +44,16 @@ internal object Json {
       it as? JsonObject ?: throw ProtocolException("Field $key must contain objects.")
     }
   }
+
+  fun optStringArray(obj: JsonObject, key: String): List<String>? {
+    val array = obj.get(key) ?: return null
+    if (array.isJsonNull) return null
+    if (!array.isJsonArray) throw ProtocolException("Field $key must be an array.")
+    return array.asJsonArray.map { element ->
+      if (!element.isJsonPrimitive || !element.asJsonPrimitive.isString) {
+        throw ProtocolException("Field $key must contain strings.")
+      }
+      element.asString
+    }
+  }
 }

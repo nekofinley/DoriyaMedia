@@ -264,6 +264,7 @@ pub struct MpvRuntime {
     next_request_id: u64,
     timeouts: RuntimeTimeouts,
     failed: bool,
+    pending_events: Vec<MpvEvent>,
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +367,7 @@ impl MpvRuntime {
             next_request_id: 1,
             timeouts,
             failed: false,
+            pending_events: Vec::new(),
         };
 
         // This first acknowledgement shares the startup deadline with pipe
@@ -385,25 +387,41 @@ impl MpvRuntime {
     }
 
     pub fn command(&mut self, command: &[Value]) -> Result<RuntimeReply, MpvError> {
-        self.command_until(
+        let mut reply = self.command_until(
             command,
             Instant::now()
                 .checked_add(self.timeouts.request)
                 .ok_or(MpvError::Internal)?,
-        )
-    }
-
-    pub fn ping(&mut self) -> Result<(), MpvError> {
-        self.command(&[json!("get_property"), json!("pause")])
-            .map(|_| ())
+        )?;
+        self.pending_events.append(&mut reply.events);
+        Ok(RuntimeReply {
+            data: reply.data,
+            events: Vec::new(),
+        })
     }
 
     pub fn request_property(&mut self, property: &str) -> Result<Option<Value>, MpvError> {
+        let (value, mut events) = self.request_property_with_events(property)?;
+        self.pending_events.append(&mut events);
+        Ok(value)
+    }
+
+    pub fn request_property_with_events(
+        &mut self,
+        property: &str,
+    ) -> Result<(Option<Value>, Vec<MpvEvent>), MpvError> {
         if !crate::player::ipc::ALLOWED_READ_PROPERTIES.contains(&property) {
             return Err(MpvError::InvalidCommand);
         }
-        let reply = self.command(&[json!("get_property"), json!(property)])?;
-        Ok(reply.data)
+        let reply = self.command_until(
+            &[json!("get_property"), json!(property)],
+            Instant::now()
+                .checked_add(self.timeouts.request)
+                .ok_or(MpvError::Internal)?,
+        )?;
+        let mut events = std::mem::take(&mut self.pending_events);
+        events.extend(reply.events);
+        Ok((reply.data, events))
     }
 
     pub fn open_media(
@@ -444,7 +462,8 @@ impl MpvRuntime {
             .ok_or(MpvError::Internal)?;
         let command =
             crate::player::seek_command(position_seconds).ok_or(MpvError::InvalidCommand)?;
-        self.command_until(command_array(&command), deadline)?;
+        let reply = self.command_until(command_array(&command), deadline)?;
+        self.pending_events.extend(reply.events);
         self.wait_until_seek_complete(deadline)
     }
 
@@ -508,38 +527,32 @@ impl MpvRuntime {
         deadline: Instant,
     ) -> Result<MediaOpened, MpvError> {
         media_commands_allowed(media, policy).map_err(MpvError::from)?;
-        let (headers_command, pause_command, load_command, audio_command) =
-            crate::player::load_commands(media);
-        let header_reply = self.command_until(command_array(&headers_command), deadline)?;
+        let commands = crate::player::load_commands(media);
+        let header_reply = self.command_until(command_array(commands.headers()), deadline)?;
         // Events from the header update belong to the previous media
         // generation (or are spurious), so they must not satisfy this open.
         drop(header_reply);
-        self.command_until(command_array(&pause_command), deadline)?;
-        let load_reply = self.command_until(command_array(&load_command), deadline)?;
+        self.command_until(command_array(commands.pause()), deadline)?;
+        let load_reply = self.command_until(command_array(commands.load()), deadline)?;
         let mut events = Vec::new();
         events.extend(load_reply.events);
-        if let Some(error) = media_event_error(&events, media.audio().is_some()) {
+        if let Some(error) = media_event_error(&events, false) {
             return Err(error);
         }
-        if let Some(audio_command) = audio_command {
-            let reply = self.command_until(command_array(&audio_command), deadline)?;
-            events.extend(reply.events);
-            if let Some(error) = media_event_error(&events, media.audio().is_some()) {
-                return Err(error);
-            }
-        }
-
+        // mpv rejects `audio-add` until the main file has finished loading.
+        // The W2 single-stream path implicitly waited here; the dual-stream
+        // path must make that ordering explicit rather than relying on a
+        // later track poll.
         loop {
             if media_file_has_loaded(&events) {
-                return Ok(MediaOpened { events });
+                break;
             }
-            if let Some(error) = media_event_error(&events, media.audio().is_some()) {
+            if let Some(error) = media_event_error(&events, false) {
                 return Err(error);
             }
             if Instant::now() >= deadline {
                 return Err(MpvError::MediaOpenTimeout);
             }
-
             let reply = self.command_until(&[json!("get_property"), json!("pause")], deadline)?;
             let observed_events = reply.events.len();
             events.extend(reply.events);
@@ -550,6 +563,19 @@ impl MpvRuntime {
                 );
             }
         }
+        if let Some((audio_headers, audio_command)) = commands.audio() {
+            self.command_until(command_array(audio_headers), deadline)?;
+            let reply = self
+                .command_until(command_array(audio_command), deadline)
+                .map_err(|error| match error {
+                    MpvError::IpcRejected => MpvError::MediaAudioLoadFailed,
+                    other => other,
+                })?;
+            let audio_events = reply.events;
+            events.extend(audio_events);
+        }
+
+        Ok(MediaOpened { events })
     }
 
     fn confirm_loaded_tracks_until(
@@ -576,7 +602,11 @@ impl MpvRuntime {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(MpvError::MediaLoadFailed);
+                return Err(if audio_requested && !external_audio_ready {
+                    MpvError::MediaAudioLoadFailed
+                } else {
+                    MpvError::MediaLoadFailed
+                });
             }
             thread::sleep(
                 MEDIA_OPEN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
@@ -646,6 +676,7 @@ impl MpvRuntime {
             next_request_id: 1,
             timeouts,
             failed: false,
+            pending_events: Vec::new(),
         }
     }
 }
@@ -791,19 +822,23 @@ fn command_array(command: &Value) -> &[Value] {
 }
 
 fn media_event_error(events: &[MpvEvent], audio_requested: bool) -> Option<MpvError> {
-    events.iter().find_map(|event| match event {
-        MpvEvent::EndFile(EndFileReason::Error | EndFileReason::Unknown) => {
-            Some(if audio_requested {
-                MpvError::MediaAudioLoadFailed
-            } else {
-                MpvError::MediaLoadFailed
-            })
+    let mut saw_start = false;
+    for event in events {
+        match event {
+            MpvEvent::StartFile => saw_start = true,
+            MpvEvent::EndFile(EndFileReason::Error | EndFileReason::Unknown) if saw_start => {
+                return Some(if audio_requested {
+                    MpvError::MediaAudioLoadFailed
+                } else {
+                    MpvError::MediaLoadFailed
+                });
+            }
+            MpvEvent::EndFile(EndFileReason::Error | EndFileReason::Unknown) => {}
+            MpvEvent::EndFile(_) => saw_start = false,
+            MpvEvent::FileLoaded => {}
         }
-        MpvEvent::EndFile(EndFileReason::Eof | EndFileReason::Stop | EndFileReason::Quit) => {
-            Some(MpvError::Exited)
-        }
-        _ => None,
-    })
+    }
+    None
 }
 
 fn media_file_has_loaded(events: &[MpvEvent]) -> bool {
@@ -990,6 +1025,113 @@ pub(crate) mod tests {
         }
     }
 
+    struct RejectAudioAddIpc {
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl IpcConnection for RejectAudioAddIpc {
+        fn request(&mut self, _request_id: u64, command: &[Value]) -> Result<IpcReply, IpcError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            match command {
+                [operation, _, _] if operation.as_str() == Some("audio-add") => {
+                    Err(IpcError::Rejected)
+                }
+                [operation, property] if operation == "get_property" && property == "pause" => {
+                    Ok(IpcReply {
+                        data: Some(Value::Bool(true)),
+                        events: vec![MpvEvent::StartFile, MpvEvent::FileLoaded],
+                    })
+                }
+                _ => Ok(IpcReply {
+                    data: Some(Value::Null),
+                    events: Vec::new(),
+                }),
+            }
+        }
+
+        fn notify(&mut self, _command: &[Value]) -> Result<(), IpcError> {
+            Ok(())
+        }
+    }
+
+    struct OrderedAudioAddIpc {
+        file_loaded: bool,
+        video_headers_loaded: bool,
+        audio_headers_loaded: bool,
+        audio_added: bool,
+    }
+
+    impl IpcConnection for OrderedAudioAddIpc {
+        fn request(&mut self, _request_id: u64, command: &[Value]) -> Result<IpcReply, IpcError> {
+            match command {
+                [operation, property, headers]
+                    if operation.as_str() == Some("set_property")
+                        && property.as_str() == Some("http-header-fields") =>
+                {
+                    let fields = headers.as_array().expect("header fields");
+                    if fields.iter().any(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|value| value == "Referer: https://video.example.invalid/")
+                    }) {
+                        assert!(!self.file_loaded, "video headers must precede loadfile");
+                        self.video_headers_loaded = true;
+                    } else {
+                        assert!(self.file_loaded, "audio headers must follow file-loaded");
+                        assert!(
+                            fields.iter().any(|value| {
+                                value.as_str().is_some_and(|value| {
+                                    value == "Referer: https://audio.example.invalid/"
+                                })
+                            }),
+                            "audio header update must use the audio stream headers"
+                        );
+                        self.audio_headers_loaded = true;
+                    }
+                    Ok(IpcReply {
+                        data: None,
+                        events: Vec::new(),
+                    })
+                }
+                [operation, _] if operation.as_str() == Some("loadfile") => Ok(IpcReply {
+                    data: None,
+                    events: Vec::new(),
+                }),
+                [operation, property] if operation.as_str() == Some("get_property") => {
+                    self.file_loaded = true;
+                    Ok(IpcReply {
+                        data: if property.as_str() == Some("pause") {
+                            Some(Value::Bool(true))
+                        } else {
+                            None
+                        },
+                        events: vec![MpvEvent::StartFile, MpvEvent::FileLoaded],
+                    })
+                }
+                [operation, _, _] if operation.as_str() == Some("audio-add") => {
+                    assert!(self.file_loaded, "audio-add must follow file-loaded");
+                    assert!(
+                        self.video_headers_loaded && self.audio_headers_loaded,
+                        "audio-add must follow the per-stream header switch"
+                    );
+                    self.audio_added = true;
+                    Ok(IpcReply {
+                        data: None,
+                        events: Vec::new(),
+                    })
+                }
+                _ => Ok(IpcReply {
+                    data: None,
+                    events: Vec::new(),
+                }),
+            }
+        }
+
+        fn notify(&mut self, _command: &[Value]) -> Result<(), IpcError> {
+            Ok(())
+        }
+    }
+
     pub(crate) struct FakeChild {
         pub(crate) exited: bool,
         pub(crate) kills: Arc<AtomicUsize>,
@@ -1045,6 +1187,31 @@ pub(crate) mod tests {
             MediaPolicy::strict(),
         )
         .expect("valid test media")
+    }
+
+    fn valid_dual_stream_media() -> ValidatedMedia {
+        validate_media(
+            MediaLoadRequest {
+                url: "https://media.example.invalid/video.mp4".to_owned(),
+                headers: [(
+                    "Referer".to_owned(),
+                    "https://video.example.invalid/".to_owned(),
+                )]
+                .into_iter()
+                .collect(),
+                audio: Some(crate::player::media::MediaStreamRequest {
+                    url: "https://media.example.invalid/audio.mp4".to_owned(),
+                    headers: [(
+                        "Referer".to_owned(),
+                        "https://audio.example.invalid/".to_owned(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+            },
+            MediaPolicy::strict(),
+        )
+        .expect("valid dual-stream media")
     }
 
     #[test]
@@ -1237,6 +1404,89 @@ pub(crate) mod tests {
             Err(MpvError::MediaLoadFailed)
         );
         assert!(requests.load(Ordering::SeqCst) > 1);
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn missing_external_audio_is_a_retryable_media_failure() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(TrackListIpc {
+                tracks: Some(json!([
+                    {"type": "video", "selected": true},
+                    {"type": "audio", "selected": true, "external": false}
+                ])),
+                requests,
+                fail_command: false,
+                commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            RuntimeTimeouts {
+                request: Duration::from_millis(30),
+                ..test_timeouts()
+            },
+        );
+
+        assert_eq!(
+            runtime.confirm_loaded_tracks(true, false),
+            Err(MpvError::MediaAudioLoadFailed)
+        );
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn rejected_audio_add_is_retryable_and_does_not_wait_for_timeout() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(RejectAudioAddIpc {
+                requests: requests.clone(),
+            }),
+            test_timeouts(),
+        );
+
+        assert!(matches!(
+            runtime.open_media(&valid_dual_stream_media(), MediaPolicy::strict()),
+            Err(MpvError::MediaAudioLoadFailed)
+        ));
+        assert!(requests.load(Ordering::SeqCst) >= 4);
+        let _ = runtime.stop();
+    }
+
+    #[test]
+    fn audio_add_is_only_sent_after_the_primary_file_loaded() {
+        let mut runtime = MpvRuntime::from_test_parts(
+            Box::new(FakeChild {
+                exited: false,
+                kills: Arc::new(AtomicUsize::new(0)),
+                exits_after: None,
+                requested_at: None,
+                kill_fails: false,
+            }),
+            Box::new(OrderedAudioAddIpc {
+                file_loaded: false,
+                video_headers_loaded: false,
+                audio_headers_loaded: false,
+                audio_added: false,
+            }),
+            test_timeouts(),
+        );
+
+        runtime
+            .open_media(&valid_dual_stream_media(), MediaPolicy::strict())
+            .expect("ordered dual-stream open");
         let _ = runtime.stop();
     }
 
@@ -1463,6 +1713,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_end_file_events_cannot_abort_a_new_media_generation() {
+        assert_eq!(
+            media_event_error(
+                &[
+                    MpvEvent::EndFile(EndFileReason::Stop),
+                    MpvEvent::StartFile,
+                    MpvEvent::FileLoaded,
+                ],
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            media_event_error(
+                &[MpvEvent::StartFile, MpvEvent::EndFile(EndFileReason::Error)],
+                false,
+            ),
+            Some(MpvError::MediaLoadFailed)
+        );
+    }
+
+    #[test]
     fn stop_is_bounded_and_kills_a_child_that_ignores_quit() {
         let kills = Arc::new(AtomicUsize::new(0));
         let mut runtime = MpvRuntime::from_test_parts(
@@ -1568,6 +1840,19 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires an installed mpv and a desktop session for --wid"]
     fn real_mpv_end_to_end_loads_subtitle_and_seeks() {
+        run_real_mpv_smoke(false);
+    }
+
+    #[test]
+    #[ignore = "requires an installed mpv and a desktop session for --wid"]
+    fn real_mpv_end_to_end_dual_stream_headers_and_seeks() {
+        for run in 1..=3 {
+            eprintln!("dual-stream smoke run {run}/3");
+            run_real_mpv_smoke(true);
+        }
+    }
+
+    fn run_real_mpv_smoke(dual_stream: bool) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::AtomicBool;
@@ -1682,13 +1967,18 @@ pub(crate) mod tests {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn serve(
             stream: &mut TcpStream,
-            media: &[u8],
+            video: &[u8],
             media_path: &str,
             subtitle_path: &str,
             expected_referer: &str,
             expected_user_agent: &str,
+            audio: Option<&[u8]>,
+            audio_path: &str,
+            expected_audio_referer: &str,
+            expected_audio_user_agent: &str,
             requests: &Mutex<Vec<String>>,
         ) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1730,11 +2020,35 @@ pub(crate) mod tests {
                 .expect("fixture request log")
                 .push(request_line.trim_end().to_owned());
 
-            // mpv appends its own User-Agent after the injected header, so the
-            // fixture accepts any User-Agent line that carries the injected
-            // value but requires the exact Referer.
-            let header_mismatch = !referers.iter().any(|value| value == expected_referer)
-                || !user_agents.iter().any(|value| value == expected_user_agent);
+            // Each stream must carry its own headers on every request,
+            // including Range reconnects after a seek. mpv appends its own
+            // User-Agent after the injected value, so that line is a
+            // containment check while Referer is exact.
+            let expected = if target == audio_path {
+                (expected_audio_referer, expected_audio_user_agent)
+            } else if target == media_path {
+                (expected_referer, expected_user_agent)
+            } else {
+                ("", "")
+            };
+            let is_media_path = target == media_path || target == audio_path;
+            let cross_stream_leak = if target == audio_path {
+                referers.iter().any(|value| value == expected_referer)
+                    || user_agents
+                        .iter()
+                        .any(|value| value.contains(expected_user_agent))
+            } else if target == media_path {
+                referers.iter().any(|value| value == expected_audio_referer)
+                    || user_agents
+                        .iter()
+                        .any(|value| value.contains(expected_audio_user_agent))
+            } else {
+                false
+            };
+            let header_mismatch = is_media_path
+                && (!referers.iter().any(|value| value == expected.0)
+                    || !user_agents.iter().any(|value| value.contains(expected.1))
+                    || cross_stream_leak);
             let (status, headers, body): (&str, Vec<String>, &[u8]) = if header_mismatch {
                 (
                     "403 Forbidden",
@@ -1750,8 +2064,16 @@ pub(crate) mod tests {
                     ],
                     VTT,
                 )
-            } else if target == media_path {
-                let size = media.len();
+            } else if target == media_path || audio.is_some_and(|_| target == audio_path) {
+                let (body, content_type) = if target == audio_path {
+                    (
+                        audio.expect("audio path only exists for a dual-stream fixture"),
+                        "audio/mp4",
+                    )
+                } else {
+                    (video, "video/mp4")
+                };
+                let size = body.len();
                 let (start, end, partial) = match range.as_deref() {
                     Some(value) => {
                         let value = value.trim_start_matches("bytes=");
@@ -1766,9 +2088,9 @@ pub(crate) mod tests {
                     }
                     None => (0, size - 1, false),
                 };
-                let slice = &media[start..=end];
+                let slice = &body[start..=end];
                 let mut headers = vec![
-                    "Content-Type: video/mp4".to_owned(),
+                    format!("Content-Type: {content_type}"),
                     "Accept-Ranges: bytes".to_owned(),
                     format!("Content-Length: {}", slice.len()),
                 ];
@@ -1805,22 +2127,48 @@ pub(crate) mod tests {
             let _ = stream.flush();
         }
 
-        let media_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("..")
-            .join("spikes/windows-player/fixtures/synthetic/s1-h264-aac.mp4");
+            .join("spikes/windows-player/fixtures/synthetic");
+        let media_path = fixture_root.join(if dual_stream {
+            "s1-video-only.mp4"
+        } else {
+            "s1-h264-aac.mp4"
+        });
         let media = fs::read(&media_path).expect("read synthetic fixture");
+        let audio = dual_stream.then(|| {
+            fs::read(fixture_root.join("s1-audio-only.mp4")).expect("read synthetic audio fixture")
+        });
         let token = format!("doriya-smoke-{}", std::process::id());
-        let media_target = format!("/{token}/s1-h264-aac.mp4");
+        let media_target = format!(
+            "/{token}/{}",
+            if dual_stream {
+                "s1-video-only.mp4"
+            } else {
+                "s1-h264-aac.mp4"
+            }
+        );
+        let audio_target = format!("/{token}/s1-audio-only.mp4");
         let subtitle_target =
             "/api/v1/playback/subtitle-sessions/ss_abcdefghijklmnopqrstuvwx/subtitle.vtt"
                 .to_owned();
-        let referer = "https://www.bilibili.com/".to_owned();
-        let user_agent = "Doriya-W2-Smoke/1".to_owned();
-
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture");
         let port = listener.local_addr().expect("fixture addr").port();
+        let subtitle_url = format!("http://127.0.0.1:{port}{subtitle_target}");
+        let media_url = format!("http://127.0.0.1:{port}{media_target}");
+        let audio_url = format!("http://127.0.0.1:{port}{audio_target}");
+        let referer = "https://www.bilibili.com/".to_owned();
+        let user_agent = "Doriya-W2-Smoke/1".to_owned();
+        // mpv has one global `http-header-fields` property. The runtime
+        // installs the video value before `loadfile` and switches to the audio
+        // value only after the primary file has loaded, immediately before
+        // `audio-add`. Distinct values expose any cross-stream inheritance.
+        let audio_referer = "https://www.bilibili.com/audio/".to_owned();
+        let audio_user_agent = "Doriya-W3-Audio-Headers/1".to_owned();
+        let policy = MediaPolicy::allow_loopback_http();
+
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
         let thread = {
@@ -1828,9 +2176,13 @@ pub(crate) mod tests {
             let requests = requests.clone();
             let media = media.clone();
             let media_target = media_target.clone();
+            let audio = audio.clone();
+            let audio_target = audio_target.clone();
             let subtitle_target = subtitle_target.clone();
             let referer = referer.clone();
             let user_agent = user_agent.clone();
+            let audio_referer = audio_referer.clone();
+            let audio_user_agent = audio_user_agent.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1839,9 +2191,13 @@ pub(crate) mod tests {
                     let Ok(mut stream) = stream else { continue };
                     let media = media.clone();
                     let media_target = media_target.clone();
+                    let audio = audio.clone();
+                    let audio_target = audio_target.clone();
                     let subtitle_target = subtitle_target.clone();
                     let referer = referer.clone();
                     let user_agent = user_agent.clone();
+                    let audio_referer = audio_referer.clone();
+                    let audio_user_agent = audio_user_agent.clone();
                     let requests = requests.clone();
                     // mpv opens speculative connections and keeps them idle;
                     // one thread per connection keeps later GETs from being
@@ -1854,6 +2210,10 @@ pub(crate) mod tests {
                             &subtitle_target,
                             &referer,
                             &user_agent,
+                            audio.as_deref(),
+                            &audio_target,
+                            &audio_referer,
+                            &audio_user_agent,
                             &requests,
                         );
                     });
@@ -1865,6 +2225,30 @@ pub(crate) mod tests {
             thread: Some(thread),
             port,
         };
+        let missing_audio: Option<ValidatedMedia> = dual_stream.then(|| {
+            validate_media(
+                MediaLoadRequest {
+                    url: media_url.clone(),
+                    headers: [
+                        ("Referer".to_owned(), referer.clone()),
+                        ("User-Agent".to_owned(), user_agent.clone()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    audio: Some(crate::player::media::MediaStreamRequest {
+                        url: format!("http://127.0.0.1:{port}/{token}/missing-audio.mp4"),
+                        headers: [
+                            ("Referer".to_owned(), referer.clone()),
+                            ("User-Agent".to_owned(), user_agent.clone()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    }),
+                },
+                policy,
+            )
+            .expect("valid missing-audio media shape")
+        });
 
         let application = hidden_window();
         let executable = env::var_os("DORIYA_MPV_PATH")
@@ -1887,7 +2271,6 @@ pub(crate) mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         };
-        let policy = MediaPolicy::allow_loopback_http();
         let launch = MpvLaunchConfig::new(executable, &digest, application.0).expect("launch cfg");
         let spawned_at = Instant::now();
         let mut runtime = match MpvRuntime::spawn_with_policy(launch, policy) {
@@ -1911,8 +2294,6 @@ pub(crate) mod tests {
             "mpv must answer the version property: {version:?}"
         );
 
-        let media_url = format!("http://127.0.0.1:{port}{media_target}");
-        let subtitle_url = format!("http://127.0.0.1:{port}{subtitle_target}");
         let media = validate_media(
             MediaLoadRequest {
                 url: media_url,
@@ -1922,7 +2303,15 @@ pub(crate) mod tests {
                 ]
                 .into_iter()
                 .collect(),
-                audio: None,
+                audio: audio.map(|_| crate::player::media::MediaStreamRequest {
+                    url: audio_url,
+                    headers: [
+                        ("Referer".to_owned(), audio_referer.clone()),
+                        ("User-Agent".to_owned(), audio_user_agent.clone()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }),
             },
             policy,
         )
@@ -1931,8 +2320,8 @@ pub(crate) mod tests {
             .open_media(&media, policy)
             .expect("load fixture through mpv");
         runtime
-            .confirm_loaded_tracks(false, true)
-            .expect("confirm video and muxed audio");
+            .confirm_loaded_tracks(dual_stream, !dual_stream)
+            .expect("confirm video and audio roles");
         runtime
             .command(&[json!("sub-add"), json!(subtitle_url), json!("select")])
             .expect("attach vtt subtitle");
@@ -1957,7 +2346,15 @@ pub(crate) mod tests {
             !tracks.has_selected(TrackKind::Subtitle, None),
             "sid=no must deselect every subtitle"
         );
-        for position in [1.0, 0.5, 1.5, 2.0] {
+        let positions: &[f64] = if dual_stream {
+            &[
+                1.0, 2.0, 0.5, 2.5, 1.5, 0.75, 2.25, 1.25, 2.75, 0.25, 1.0, 2.0, 0.5, 2.5, 1.5,
+                0.75, 2.25, 1.25, 2.75, 0.25,
+            ]
+        } else {
+            &[1.0, 0.5, 1.5, 2.0]
+        };
+        for position in positions.iter().copied() {
             runtime.seek_to(position).expect("seek fixture");
             // mpv reports `seeking=false` once the decoder has repositioned,
             // but `time-pos` can lag by a poll or two on a short synthetic
@@ -1983,6 +2380,19 @@ pub(crate) mod tests {
         runtime
             .command(&[json!("set_property"), json!("pause"), json!(true)])
             .expect("pause");
+        if let Some(missing_audio) = missing_audio.as_ref() {
+            match runtime.open_media(missing_audio, policy) {
+                Err(MpvError::MediaAudioLoadFailed) => {}
+                Ok(_) => assert_eq!(
+                    runtime.confirm_loaded_tracks(true, false),
+                    Err(MpvError::MediaAudioLoadFailed),
+                    "a missing external audio source must fail closed"
+                ),
+                Err(error) => {
+                    panic!("a missing external audio source returned unexpected error: {error:?}")
+                }
+            }
+        }
 
         let report = runtime.stop();
         assert!(report.exit_confirmed, "mpv must exit: {report:?}");
@@ -2004,5 +2414,15 @@ pub(crate) mod tests {
                 .any(|line| line.contains(&subtitle_target)),
             "mpv must fetch the VTT capability"
         );
+        if dual_stream {
+            assert!(
+                requests
+                    .lock()
+                    .expect("fixture request log")
+                    .iter()
+                    .any(|line| line.contains(&audio_target) && line.starts_with("GET ")),
+                "mpv must GET the external audio stream"
+            );
+        }
     }
 }

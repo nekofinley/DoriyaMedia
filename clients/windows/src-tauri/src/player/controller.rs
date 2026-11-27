@@ -298,6 +298,13 @@ pub struct PlaybackStartReservation {
     generation: u64,
 }
 
+struct RecoveredPlayback {
+    view: PlaybackView,
+    transport: PlaybackTransportKind,
+    ticket_id: String,
+    remaining_transports: Vec<PlaybackTransportKind>,
+}
+
 impl PlaybackStartReservation {
     pub fn generation(&self) -> u64 {
         self.generation
@@ -310,8 +317,49 @@ struct ServiceState {
 }
 
 struct PlaybackHandle {
+    generation: u64,
     file_id: i64,
     view: PlaybackView,
+    transport: PlaybackTransportKind,
+    ticket_id: String,
+    remaining_transports: Vec<PlaybackTransportKind>,
+    features: PlaybackFeatures,
+    media_recovery_attempted: bool,
+}
+
+/// Feature gates are server-owned. The client only stops advertising and
+/// requesting a transport when the corresponding gate is off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaybackFeatures {
+    pub direct_http_enabled: bool,
+    pub server_proxy_enabled: bool,
+    pub direct_dash_enabled: bool,
+    pub server_hls_enabled: bool,
+}
+
+impl PlaybackFeatures {
+    pub const fn new(
+        direct_http_enabled: bool,
+        server_proxy_enabled: bool,
+        direct_dash_enabled: bool,
+        server_hls_enabled: bool,
+    ) -> Self {
+        Self {
+            direct_http_enabled,
+            server_proxy_enabled,
+            direct_dash_enabled,
+            server_hls_enabled,
+        }
+    }
+
+    const fn allows(self, transport: PlaybackTransportKind) -> bool {
+        match transport {
+            PlaybackTransportKind::DirectHttp => self.direct_http_enabled,
+            PlaybackTransportKind::DirectDash => self.direct_dash_enabled,
+            PlaybackTransportKind::ServerProxy => self.server_proxy_enabled,
+            PlaybackTransportKind::ServerHls => self.server_hls_enabled,
+        }
+    }
 }
 
 impl PlaybackSessionService {
@@ -354,11 +402,36 @@ impl PlaybackSessionService {
         file_id: i64,
         start_position_seconds: Option<f64>,
     ) -> Result<PlaybackView, ClientError> {
+        self.start_with_capability_probe_and_features(
+            source,
+            capability_probe,
+            PlaybackFeatures::new(true, true, false, true),
+            access_token,
+            device_id,
+            file_id,
+            start_position_seconds,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_with_capability_probe_and_features(
+        &self,
+        source: &dyn PlaybackTicketSource,
+        capability_probe: &dyn CapabilityProbe,
+        features: PlaybackFeatures,
+        access_token: &str,
+        device_id: &str,
+        file_id: i64,
+        start_position_seconds: Option<f64>,
+    ) -> Result<PlaybackView, ClientError> {
         let generation = self.reserve_start().generation();
         self.start_reserved_with_capability_probe(
             generation,
             source,
             capability_probe,
+            features,
             access_token,
             device_id,
             file_id,
@@ -404,6 +477,7 @@ impl PlaybackSessionService {
         generation: u64,
         source: &dyn PlaybackTicketSource,
         capability_probe: &dyn CapabilityProbe,
+        features: PlaybackFeatures,
         access_token: &str,
         device_id: &str,
         file_id: i64,
@@ -436,12 +510,8 @@ impl PlaybackSessionService {
             return Err(playback_cancelled());
         }
 
-        let capabilities = playback_capabilities();
-        let transport_order = [
-            PlaybackTransportKind::DirectHttp,
-            PlaybackTransportKind::ServerProxy,
-            PlaybackTransportKind::ServerHls,
-        ];
+        let capabilities = playback_capabilities_for(features);
+        let transport_order = playback_transport_order(features);
 
         let ticket = tokio::select! {
             biased;
@@ -467,8 +537,13 @@ impl PlaybackSessionService {
             .transport
             .as_ref()
             .map(crate::models::PlaybackTransport::kind);
-        let has_next_transport = issued_kind
-            .is_some_and(|kind| issued.transport_order().any(|next_kind| next_kind != kind));
+        let issued_transport = issued
+            .transport
+            .as_ref()
+            .map(crate::models::PlaybackTransport::kind)
+            .ok_or_else(|| protocol_error("The playback ticket did not include a transport."))?;
+        let next_fallback =
+            next_playback_fallback(issued_transport, &remaining_transports, features);
         if issued_kind.is_some_and(|kind| {
             !remaining_transports.is_empty()
                 && remaining_transports.iter().all(|next| *next == kind)
@@ -477,15 +552,50 @@ impl PlaybackSessionService {
                 "The playback ticket did not advertise a different fallback transport.",
             ));
         }
-        let mut prepared = self.prepare_playback(file_id, issued)?;
-        let issued_transport = prepared.transport();
-        let mut recovery_candidate = has_next_transport
+        let mut prepared = self.prepare_playback(file_id, issued, features)?;
+        let issued_ticket_id = ticket_id.clone();
+        let mut opened_transport = issued_transport;
+        let mut opened_remaining_transports = remaining_transports.clone();
+        let mut recovery_candidate = next_fallback
+            .is_some()
             .then(|| self.recovery_candidate(&prepared, &remaining_transports))
             .flatten();
         prepared.start_position_seconds = start_position_seconds;
         let view = match self.open_prepared(generation, prepared).await {
             Ok(view) => view,
             Err(error) => {
+                if error.code == BackendError::MediaLoadFailed.code()
+                    && is_direct_transport(issued_transport)
+                {
+                    if let Some(recovered) = self
+                        .refresh_direct_transport(
+                            generation,
+                            source,
+                            access_token,
+                            file_id,
+                            start_position_seconds,
+                            &ticket_id,
+                            issued_transport,
+                            &remaining_transports,
+                            features,
+                        )
+                        .await?
+                    {
+                        let mut state = self.state.lock().await;
+                        state.current = Some(PlaybackHandle {
+                            generation,
+                            file_id,
+                            view: recovered.view.clone(),
+                            transport: recovered.transport,
+                            ticket_id: recovered.ticket_id,
+                            remaining_transports: recovered.remaining_transports,
+                            features,
+                            media_recovery_attempted: false,
+                        });
+                        drop(operation);
+                        return Ok(recovered.view);
+                    }
+                }
                 let Some((probe_transport, probe_url)) = recovery_candidate
                     .take()
                     .filter(|_| error.code == BackendError::MediaLoadFailed.code())
@@ -543,7 +653,8 @@ impl PlaybackSessionService {
                         "The refreshed playback ticket changed identity.",
                     ));
                 }
-                let mut refreshed = match self.prepare_playback(file_id, issuance) {
+                let next_remaining_transports = issuance.remaining_transports.clone();
+                let mut refreshed = match self.prepare_playback(file_id, issuance, features) {
                     Ok(refreshed) => refreshed,
                     Err(error) => {
                         self.clear_current_state().await;
@@ -551,15 +662,19 @@ impl PlaybackSessionService {
                     }
                 };
                 let next_transport = refreshed.transport();
-                if next_transport == issued_transport {
+                if next_fallback != Some(next_transport) {
                     self.clear_current_state().await;
                     return Err(protocol_error(
-                        "The refreshed playback transport did not advance.",
+                        "The refreshed playback transport did not advance to the advertised fallback.",
                     ));
                 }
                 refreshed.start_position_seconds = start_position_seconds;
                 match self.open_prepared(generation, refreshed).await {
-                    Ok(view) => view,
+                    Ok(view) => {
+                        opened_transport = next_transport;
+                        opened_remaining_transports = next_remaining_transports;
+                        view
+                    }
                     Err(error) => {
                         self.clear_current_state().await;
                         return Err(error);
@@ -569,8 +684,14 @@ impl PlaybackSessionService {
         };
         let mut state = self.state.lock().await;
         state.current = Some(PlaybackHandle {
+            generation,
             file_id,
             view: view.clone(),
+            transport: opened_transport,
+            ticket_id: issued_ticket_id,
+            remaining_transports: opened_remaining_transports,
+            features,
+            media_recovery_attempted: false,
         });
         drop(operation);
         Ok(view)
@@ -648,6 +769,90 @@ impl PlaybackSessionService {
         Some((transport, url.to_owned()))
     }
 
+    /// Refreshes a direct transport ticket at most once. The server advances exactly
+    /// one candidate per ticket refresh; the new transport is validated and
+    /// opened here without ever constructing a second ticket.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_direct_transport(
+        &self,
+        generation: u64,
+        source: &dyn PlaybackTicketSource,
+        access_token: &str,
+        file_id: i64,
+        start_position_seconds: Option<f64>,
+        ticket_id: &str,
+        issued_transport: PlaybackTransportKind,
+        remaining_transports: &[PlaybackTransportKind],
+        features: PlaybackFeatures,
+    ) -> Result<Option<RecoveredPlayback>, ClientError> {
+        let Some(expected_fallback) =
+            next_playback_fallback(issued_transport, remaining_transports, features)
+        else {
+            return Ok(None);
+        };
+        self.stop_and_clear().await;
+        self.ensure_generation(generation)?;
+        let refreshed = tokio::select! {
+            biased;
+            _ = self.cancelled(generation) => return Err(playback_cancelled()),
+            refreshed = source.refresh(access_token, ticket_id) => refreshed,
+        };
+        let refreshed = match refreshed {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                self.clear_current_state().await;
+                return Err(refresh_request_error(error));
+            }
+        };
+        self.ensure_generation(generation)?;
+        let issuance = match refreshed {
+            PlaybackTicketResponse::Issuance(issuance)
+                if issuance.state == PlaybackTicketState::Consuming
+                    && issuance.transport.is_some() =>
+            {
+                *issuance
+            }
+            response => {
+                self.clear_current_state().await;
+                return Err(refresh_response_error(&response));
+            }
+        };
+        if issuance.ticket_id != ticket_id {
+            self.clear_current_state().await;
+            return Err(protocol_error(
+                "The refreshed playback ticket changed identity.",
+            ));
+        }
+        let remaining = issuance.remaining_transports.clone();
+        let mut prepared = match self.prepare_playback(file_id, issuance, features) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.clear_current_state().await;
+                return Err(error);
+            }
+        };
+        let next_transport = prepared.transport();
+        if next_transport != expected_fallback {
+            self.clear_current_state().await;
+            return Err(protocol_error(
+                "The refreshed playback transport did not advance to the advertised fallback.",
+            ));
+        }
+        prepared.start_position_seconds = start_position_seconds;
+        match self.open_prepared(generation, prepared).await {
+            Ok(view) => Ok(Some(RecoveredPlayback {
+                view,
+                transport: next_transport,
+                ticket_id: ticket_id.to_owned(),
+                remaining_transports: remaining,
+            })),
+            Err(error) => {
+                self.clear_current_state().await;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn control(
         &self,
         command: PlaybackControlCommand,
@@ -708,6 +913,64 @@ impl PlaybackSessionService {
                     .unwrap_or_else(|| stopped_view(0))
             }
         }
+    }
+
+    /// Attempts one ticket-preserving fallback after a dual-stream media
+    /// failure. The caller supplies the authenticated ticket source so the
+    /// WebView never needs to see ticket state or transport material.
+    pub async fn recover_media_failure(
+        &self,
+        source: &dyn PlaybackTicketSource,
+        access_token: &str,
+    ) -> Option<PlaybackView> {
+        let _operation = self.operation.lock().await;
+        let (generation, file_id, ticket_id, transport, remaining_transports, resume, features) = {
+            let mut state = self.state.lock().await;
+            let handle = state.current.as_mut()?;
+            if !is_direct_transport(handle.transport) || handle.media_recovery_attempted {
+                return None;
+            }
+            handle.media_recovery_attempted = true;
+            (
+                handle.generation,
+                handle.file_id,
+                handle.ticket_id.clone(),
+                handle.transport,
+                handle.remaining_transports.clone(),
+                handle.view.position_seconds,
+                handle.features,
+            )
+        };
+        let recovered = self
+            .refresh_direct_transport(
+                generation,
+                source,
+                access_token,
+                file_id,
+                Some(resume),
+                &ticket_id,
+                transport,
+                &remaining_transports,
+                features,
+            )
+            .await
+            .ok()
+            .flatten()?;
+        let mut state = self.state.lock().await;
+        if !self.is_current_generation(generation) {
+            return None;
+        }
+        state.current = Some(PlaybackHandle {
+            generation,
+            file_id,
+            view: recovered.view.clone(),
+            transport: recovered.transport,
+            ticket_id: recovered.ticket_id,
+            remaining_transports: recovered.remaining_transports,
+            features,
+            media_recovery_attempted: false,
+        });
+        Some(recovered.view)
     }
 
     pub async fn stop(&self) -> Result<PlaybackView, ClientError> {
@@ -843,52 +1106,17 @@ impl PlaybackSessionService {
         &self,
         file_id: i64,
         issuance: crate::models::PlaybackTicketIssuance,
+        features: PlaybackFeatures,
     ) -> Result<PreparedPlayback, ClientError> {
         let transport = issuance
             .transport
             .ok_or_else(|| protocol_error("The playback ticket did not include a transport."))?;
         let kind = transport.kind();
-        if kind == PlaybackTransportKind::DirectDash {
-            return Err(ClientError::new(
-                "unsupported_media",
-                "Direct DASH merging is not supported by this client.",
+        if !features.allows(kind) {
+            return Err(protocol_error(
+                "The server issued a playback transport that was disabled.",
             ));
         }
-        // W2 conservatively advertises supports_headers=false. A server must
-        // therefore not return source headers to this client.
-        if transport.streams().iter().any(|stream| {
-            stream
-                .headers
-                .referer
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-                || stream
-                    .headers
-                    .origin
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-                || stream
-                    .headers
-                    .user_agent
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-                || stream
-                    .headers
-                    .accept
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-                || stream
-                    .headers
-                    .accept_language
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-        }) {
-            return Err(ClientError::new(
-                "protocol_error",
-                "The playback transport included headers this client did not advertise.",
-            ));
-        }
-
         let muxed = transport
             .streams()
             .iter()
@@ -904,17 +1132,37 @@ impl PlaybackSessionService {
         let primary = muxed.or(video).ok_or_else(|| {
             protocol_error("The playback transport did not include a playable stream.")
         })?;
+        if kind == PlaybackTransportKind::DirectDash
+            && (muxed.is_some()
+                || video.is_none()
+                || audio.is_none()
+                || transport.streams().len() != 2)
+        {
+            return Err(protocol_error(
+                "The direct DASH transport must contain exactly one video and one audio stream.",
+            ));
+        }
+        if kind != PlaybackTransportKind::DirectDash && transport.streams().len() > 3 {
+            return Err(protocol_error(
+                "The playback transport included unexpected stream roles.",
+            ));
+        }
         let policy = if self.allow_loopback_http {
             MediaPolicy::allow_loopback_http()
         } else {
             MediaPolicy::strict()
         };
+        let primary_headers = playback_stream_headers(primary)?;
+        let audio_headers = audio
+            .map(playback_stream_headers)
+            .transpose()?
+            .unwrap_or_default();
         let request = MediaLoadRequest {
             url: primary.url.clone(),
-            headers: BTreeMap::new(),
+            headers: primary_headers,
             audio: audio.map(|stream| MediaStreamRequest {
                 url: stream.url.clone(),
-                headers: BTreeMap::new(),
+                headers: audio_headers,
             }),
         };
         let media = validate_media(request, policy)
@@ -997,6 +1245,24 @@ fn sanitize_subtitles(transport: &crate::models::PlaybackTransport) -> Vec<Prepa
         .collect()
 }
 
+fn playback_stream_headers(
+    stream: &crate::models::PlaybackStream,
+) -> Result<BTreeMap<String, String>, ClientError> {
+    let mut headers = BTreeMap::new();
+    for (name, value) in [
+        ("Referer", stream.headers.referer.as_deref()),
+        ("Origin", stream.headers.origin.as_deref()),
+        ("User-Agent", stream.headers.user_agent.as_deref()),
+        ("Accept", stream.headers.accept.as_deref()),
+        ("Accept-Language", stream.headers.accept_language.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            headers.insert(name.to_owned(), value.to_owned());
+        }
+    }
+    Ok(headers)
+}
+
 fn subtitle_capability_allowed(raw: &str) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
@@ -1054,6 +1320,48 @@ fn recovery_probe_path(transport: &PlaybackTransportKind) -> Option<&'static str
     }
 }
 
+fn is_direct_transport(transport: PlaybackTransportKind) -> bool {
+    matches!(
+        transport,
+        PlaybackTransportKind::DirectHttp | PlaybackTransportKind::DirectDash
+    )
+}
+
+fn playback_transport_order(features: PlaybackFeatures) -> Vec<PlaybackTransportKind> {
+    [
+        PlaybackTransportKind::DirectHttp,
+        PlaybackTransportKind::DirectDash,
+        PlaybackTransportKind::ServerProxy,
+        PlaybackTransportKind::ServerHls,
+    ]
+    .into_iter()
+    .filter(|transport| features.allows(*transport))
+    .collect()
+}
+
+fn next_playback_fallback(
+    issued: PlaybackTransportKind,
+    remaining: &[PlaybackTransportKind],
+    features: PlaybackFeatures,
+) -> Option<PlaybackTransportKind> {
+    let can_fallback = |transport: PlaybackTransportKind| match issued {
+        PlaybackTransportKind::DirectHttp => {
+            matches!(
+                transport,
+                PlaybackTransportKind::ServerProxy | PlaybackTransportKind::ServerHls
+            ) && features.allows(transport)
+        }
+        PlaybackTransportKind::DirectDash | PlaybackTransportKind::ServerProxy => {
+            transport == PlaybackTransportKind::ServerHls && features.server_hls_enabled
+        }
+        PlaybackTransportKind::ServerHls => false,
+    };
+    remaining
+        .iter()
+        .copied()
+        .find(|transport| can_fallback(*transport))
+}
+
 fn recovery_capability_path(path: &str, expected: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/playback/media-sessions/") else {
         return false;
@@ -1070,7 +1378,12 @@ fn recovery_capability_path(path: &str, expected: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 pub fn playback_capabilities() -> PlaybackClientCapabilities {
+    playback_capabilities_for(PlaybackFeatures::new(true, true, false, true))
+}
+
+fn playback_capabilities_for(features: PlaybackFeatures) -> PlaybackClientCapabilities {
     PlaybackClientCapabilities {
         platform: "windows".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1079,9 +1392,9 @@ pub fn playback_capabilities() -> PlaybackClientCapabilities {
         video_codecs: strings(&["h264", "hevc", "hevc10"]),
         audio_codecs: strings(&["aac", "eac3", "flac"]),
         subtitle_codecs: strings(&["text", "ass", "pgs"]),
-        supports_dash_merge: false,
+        supports_dash_merge: features.direct_dash_enabled,
         supports_range: true,
-        supports_headers: false,
+        supports_headers: true,
     }
 }
 
@@ -1133,6 +1446,7 @@ pub fn stopped_view(file_id: i64) -> PlaybackView {
         volume: 100.0,
         subtitles: Vec::new(),
         subtitle_error_code: None,
+        media_failed: false,
         error_code: None,
     }
 }
@@ -1255,6 +1569,7 @@ mod tests {
         statuses: Mutex<Vec<PlaybackTicket>>,
         refresh_error: Mutex<Option<ClientError>>,
         created: Mutex<Vec<String>>,
+        last_create: Mutex<Option<(PlaybackClientCapabilities, Vec<PlaybackTransportKind>)>>,
     }
 
     impl FakeTickets {
@@ -1267,6 +1582,7 @@ mod tests {
                 statuses: Mutex::new(statuses),
                 refresh_error: Mutex::new(None),
                 created: Mutex::new(Vec::new()),
+                last_create: Mutex::new(None),
             }
         }
 
@@ -1282,11 +1598,12 @@ mod tests {
             _access_token: &str,
             _file_id: i64,
             _device_id: &str,
-            _client: &PlaybackClientCapabilities,
-            _preferred_transports: &[PlaybackTransportKind],
+            client: &PlaybackClientCapabilities,
+            preferred_transports: &[PlaybackTransportKind],
         ) -> Result<PlaybackTicketResponse, ClientError> {
             self.create_calls.fetch_add(1, Ordering::SeqCst);
             self.created.lock().await.push("create".to_owned());
+            *self.last_create.lock().await = Some((client.clone(), preferred_transports.to_vec()));
             self.responses
                 .lock()
                 .await
@@ -1326,6 +1643,8 @@ mod tests {
         }
     }
 
+    type OpenedMedia = (String, Vec<String>, Option<(String, Vec<String>)>);
+
     struct FakeBackend {
         opens: AtomicUsize,
         stops: AtomicUsize,
@@ -1333,6 +1652,7 @@ mod tests {
         fail_error: std::sync::Mutex<BackendError>,
         stop_error: std::sync::Mutex<Option<BackendError>>,
         current_file_id: AtomicUsize,
+        opened: std::sync::Mutex<Option<OpenedMedia>>,
         state: Mutex<PlaybackView>,
     }
 
@@ -1345,6 +1665,7 @@ mod tests {
                 fail_error: std::sync::Mutex::new(BackendError::MediaLoadFailed),
                 stop_error: std::sync::Mutex::new(None),
                 current_file_id: AtomicUsize::new(0),
+                opened: std::sync::Mutex::new(None),
                 state: Mutex::new(PlaybackView {
                     state: "playing".to_owned(),
                     file_id: 0,
@@ -1354,6 +1675,7 @@ mod tests {
                     volume: 0.8,
                     subtitles: Vec::new(),
                     subtitle_error_code: None,
+                    media_failed: false,
                     error_code: None,
                 }),
             }
@@ -1371,6 +1693,14 @@ mod tests {
             }
             self.current_file_id
                 .store(media.file_id() as usize, Ordering::SeqCst);
+            *self.opened.lock().expect("opened streams") = Some((
+                media.media().url().to_owned(),
+                media.media().header_fields(),
+                media
+                    .media()
+                    .audio()
+                    .map(|audio| (audio.url().to_owned(), audio.header_fields())),
+            ));
             let mut view = self.state.try_lock().expect("fake backend is uncontended");
             view.file_id = media.file_id();
             view.duration_seconds = media.duration_seconds();
@@ -1539,6 +1869,28 @@ mod tests {
                 default: true,
                 forced: false,
             }],
+        }
+    }
+
+    fn direct_dash_transport(headers: PlaybackStreamHeaders) -> PlaybackTransport {
+        PlaybackTransport::DirectDash {
+            streams: vec![
+                PlaybackStream {
+                    role: PlaybackStreamRole::Video,
+                    url: "https://media.example.invalid/video.mp4".to_owned(),
+                    mime: "video/mp4".to_owned(),
+                    headers: headers.clone(),
+                    range: false,
+                },
+                PlaybackStream {
+                    role: PlaybackStreamRole::Audio,
+                    url: "https://media.example.invalid/audio.mp4".to_owned(),
+                    mime: "audio/mp4".to_owned(),
+                    headers,
+                    range: false,
+                },
+            ],
+            subtitles: Vec::new(),
         }
     }
 
@@ -1740,7 +2092,7 @@ mod tests {
             (
                 "pt_abcdefgh",
                 server_proxy_transport(),
-                "The refreshed playback transport did not advance.",
+                "The refreshed playback transport did not advance to the advertised fallback.",
             ),
         ] {
             let tickets = Arc::new(FakeTickets::new(
@@ -1866,10 +2218,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_streams_are_not_probed_for_refresh() {
+    async fn direct_dash_does_not_use_a_server_proxy_fallback() {
         let tickets = Arc::new(FakeTickets::new(
             vec![issuance_with_remaining(
-                direct_http_transport(),
+                direct_dash_transport(PlaybackStreamHeaders::default()),
                 vec![PlaybackTransportKind::ServerProxy],
             )],
             Vec::new(),
@@ -1882,16 +2234,17 @@ mod tests {
         });
         let service = PlaybackSessionService::new(backend, true);
         let error = service
-            .start_with_capability_probe(
+            .start_with_capability_probe_and_features(
                 tickets.as_ref(),
                 probe.as_ref(),
+                PlaybackFeatures::new(true, true, true, true),
                 "access",
                 "dev_1",
                 42,
                 None,
             )
             .await
-            .expect_err("direct transfer failure is not an entitlement failure");
+            .expect_err("direct-dash cannot use a server-proxy fallback");
         assert_eq!(error.code, "player_media_load_failed");
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
         assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0);
@@ -2047,9 +2400,11 @@ mod tests {
         ] {
             let service = PlaybackSessionService::new(Arc::new(FakeBackend::new()), true);
             let prepared = match issuance(transport) {
-                PlaybackTicketResponse::Issuance(issuance) => {
-                    service.prepare_playback(42, *issuance)
-                }
+                PlaybackTicketResponse::Issuance(issuance) => service.prepare_playback(
+                    42,
+                    *issuance,
+                    PlaybackFeatures::new(true, true, false, true),
+                ),
                 _ => unreachable!("issuance helper"),
             };
             assert_eq!(
@@ -2184,6 +2539,7 @@ mod tests {
                 reservation.generation(),
                 tickets.as_ref(),
                 &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, false, true),
                 "access",
                 "dev_1",
                 42,
@@ -2213,6 +2569,7 @@ mod tests {
                 current.generation(),
                 tickets.as_ref(),
                 &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, false, true),
                 "access",
                 "dev_1",
                 42,
@@ -2280,30 +2637,595 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_are_conservative_for_w2() {
+    fn capabilities_follow_the_server_feature_gates() {
         let capabilities = playback_capabilities();
         assert_eq!(capabilities.platform, "windows");
         assert_eq!(capabilities.engine, "mpv");
-        assert!(!capabilities.supports_headers);
+        assert!(capabilities.supports_headers);
         assert!(capabilities.supports_range);
         assert!(!capabilities.supports_dash_merge);
+
+        let enabled = playback_capabilities_for(PlaybackFeatures::new(true, true, true, true));
+        assert!(enabled.supports_dash_merge);
+        assert!(enabled.supports_headers);
+    }
+
+    #[test]
+    fn preferred_transports_follow_all_feature_gates() {
+        assert_eq!(
+            playback_transport_order(PlaybackFeatures::new(true, true, true, true)),
+            [
+                PlaybackTransportKind::DirectHttp,
+                PlaybackTransportKind::DirectDash,
+                PlaybackTransportKind::ServerProxy,
+                PlaybackTransportKind::ServerHls,
+            ]
+        );
+        assert_eq!(
+            playback_transport_order(PlaybackFeatures::new(false, true, false, true)),
+            [
+                PlaybackTransportKind::ServerProxy,
+                PlaybackTransportKind::ServerHls,
+            ]
+        );
+        assert!(
+            playback_transport_order(PlaybackFeatures::new(false, false, false, false)).is_empty()
+        );
     }
 
     #[tokio::test]
-    async fn headers_not_advertised_are_rejected_before_backend_open() {
-        let mut direct = transport();
-        if let PlaybackTransport::DirectHttp { streams, .. } = &mut direct {
-            streams[0].headers.referer = Some("https://source.example/".to_owned());
+    async fn disabled_direct_dash_is_neither_advertised_nor_preferred() {
+        for (enabled, expected_capability, expects_dash) in
+            [(false, false, false), (true, true, true)]
+        {
+            let tickets = Arc::new(FakeTickets::new(vec![issuance(transport())], Vec::new()));
+            let service = PlaybackSessionService::new(Arc::new(FakeBackend::new()), true);
+            service
+                .start_with_capability_probe_and_features(
+                    tickets.as_ref(),
+                    &NoCapabilityProbe,
+                    PlaybackFeatures::new(true, true, enabled, true),
+                    "access",
+                    "dev_1",
+                    42,
+                    None,
+                )
+                .await
+                .expect("direct-http playback");
+            let created = tickets
+                .last_create
+                .lock()
+                .await
+                .clone()
+                .expect("create args");
+            assert_eq!(created.0.supports_dash_merge, expected_capability);
+            assert_eq!(
+                created.1.contains(&PlaybackTransportKind::DirectDash),
+                expects_dash
+            );
         }
-        let tickets = Arc::new(FakeTickets::new(vec![issuance(direct)], Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn disabled_transport_issuance_fails_closed_before_backend_open() {
+        for (label, transport, features) in [
+            (
+                "direct-http",
+                direct_http_transport(),
+                PlaybackFeatures::new(false, true, false, true),
+            ),
+            (
+                "direct-dash",
+                direct_dash_transport(PlaybackStreamHeaders::default()),
+                PlaybackFeatures::new(true, true, false, true),
+            ),
+            (
+                "server-proxy",
+                server_proxy_transport(),
+                PlaybackFeatures::new(true, false, false, true),
+            ),
+            (
+                "server-hls",
+                server_hls_transport(),
+                PlaybackFeatures::new(true, true, false, false),
+            ),
+        ] {
+            let tickets = Arc::new(FakeTickets::new(vec![issuance(transport)], Vec::new()));
+            let backend = Arc::new(FakeBackend::new());
+            let service = PlaybackSessionService::new(backend.clone(), true);
+            let error = service
+                .start_with_capability_probe_and_features(
+                    tickets.as_ref(),
+                    &NoCapabilityProbe,
+                    features,
+                    "access",
+                    "dev_1",
+                    42,
+                    None,
+                )
+                .await
+                .expect_err("a disabled transport must not reach the backend");
+            assert_eq!(error.code, "protocol_error", "{label}");
+            assert_eq!(backend.opens.load(Ordering::SeqCst), 0, "{label}");
+            assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_headers_are_forwarded_per_stream_and_invalid_headers_fail_closed() {
+        let headers = PlaybackStreamHeaders {
+            referer: Some("https://www.example.invalid/".to_owned()),
+            user_agent: Some("Doriya-W3/1".to_owned()),
+            ..PlaybackStreamHeaders::default()
+        };
+        let tickets = Arc::new(FakeTickets::new(
+            vec![issuance(direct_dash_transport(headers))],
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("direct-dash with headers is accepted");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+        let (video_url, video_headers, audio) = backend
+            .opened
+            .lock()
+            .expect("opened streams")
+            .as_ref()
+            .expect("opened dual stream")
+            .clone();
+        assert_eq!(video_url, "https://media.example.invalid/video.mp4");
+        assert_eq!(
+            video_headers,
+            &[
+                "Referer: https://www.example.invalid/".to_owned(),
+                "User-Agent: Doriya-W3/1".to_owned(),
+            ]
+        );
+        let (audio_url, audio_headers) = audio.expect("external audio");
+        assert_eq!(audio_url, "https://media.example.invalid/audio.mp4");
+        assert_eq!(&audio_headers, &video_headers);
+
+        let mut separate = direct_dash_transport(PlaybackStreamHeaders::default());
+        if let PlaybackTransport::DirectDash { streams, .. } = &mut separate {
+            streams[0].headers.referer = Some("https://video.example.invalid/".to_owned());
+            streams[1].headers.referer = Some("https://audio.example.invalid/".to_owned());
+            streams[1].headers.user_agent = Some("Doriya-W3-Audio/1".to_owned());
+        }
+        let tickets = Arc::new(FakeTickets::new(vec![issuance(separate)], Vec::new()));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("distinct per-stream headers are accepted");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+        let (_, video_headers, audio) = backend
+            .opened
+            .lock()
+            .expect("opened streams")
+            .as_ref()
+            .expect("opened dual stream")
+            .clone();
+        assert_eq!(
+            video_headers,
+            &["Referer: https://video.example.invalid/".to_owned()]
+        );
+        let (_, audio_headers) = audio.expect("external audio");
+        assert_eq!(
+            audio_headers,
+            &[
+                "Referer: https://audio.example.invalid/".to_owned(),
+                "User-Agent: Doriya-W3-Audio/1".to_owned(),
+            ]
+        );
+
+        let mut invalid = direct_dash_transport(PlaybackStreamHeaders::default());
+        if let PlaybackTransport::DirectDash { streams, .. } = &mut invalid {
+            streams[0].headers.referer = Some("https://one.example.invalid/".to_owned());
+            streams[1].headers.referer = Some("https://two.example.invalid/".to_owned());
+            streams[1].headers.accept = Some("video/mp4\r\nCookie: SID=secret".to_owned());
+        }
+        let tickets = Arc::new(FakeTickets::new(vec![issuance(invalid)], Vec::new()));
         let backend = Arc::new(FakeBackend::new());
         let service = PlaybackSessionService::new(backend.clone(), true);
         let error = service
-            .start(tickets.as_ref(), "access", "dev_1", 42)
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
             .await
-            .expect_err("headers were not advertised");
+            .expect_err("an arbitrary stream header must fail closed");
+        assert_eq!(error.code, "header_value_invalid");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_dash_requires_both_stream_roles() {
+        let mut invalid = direct_dash_transport(PlaybackStreamHeaders::default());
+        if let PlaybackTransport::DirectDash { streams, .. } = &mut invalid {
+            streams.pop();
+        }
+        let tickets = Arc::new(FakeTickets::new(vec![issuance(invalid)], Vec::new()));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let error = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect_err("direct-dash without audio must fail closed");
         assert_eq!(error.code, "protocol_error");
         assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_dash_open_failure_refreshes_once_to_server_hls() {
+        let headers = PlaybackStreamHeaders::default();
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_dash_transport(headers),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let view = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                Some(11.0),
+            )
+            .await
+            .expect("one direct-dash fallback");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(view.position_seconds, 11.0);
+    }
+
+    #[tokio::test]
+    async fn direct_http_open_failure_uses_the_next_server_transport() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![
+                        PlaybackTransportKind::ServerProxy,
+                        PlaybackTransportKind::ServerHls,
+                    ],
+                ),
+                issuance_with_remaining(
+                    server_proxy_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let view = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                Some(9.0),
+            )
+            .await
+            .expect("direct-http falls back to the advertised server-proxy");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(view.position_seconds, 9.0);
+        let (url, _, _) = backend
+            .opened
+            .lock()
+            .expect("opened streams")
+            .as_ref()
+            .expect("opened fallback")
+            .clone();
+        assert!(url.ends_with("/stream"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn direct_http_skips_a_disabled_server_proxy_for_server_hls() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![
+                        PlaybackTransportKind::ServerProxy,
+                        PlaybackTransportKind::ServerHls,
+                    ],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, false, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("direct-http skips disabled proxy and falls back to server-hls");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        let (url, _, _) = backend
+            .opened
+            .lock()
+            .expect("opened streams")
+            .as_ref()
+            .expect("opened fallback")
+            .clone();
+        assert!(url.ends_with("/index.m3u8"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn direct_dash_falls_back_to_hls_without_using_server_proxy() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_dash_transport(PlaybackStreamHeaders::default()),
+                    vec![
+                        PlaybackTransportKind::ServerProxy,
+                        PlaybackTransportKind::ServerHls,
+                    ],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("direct-dash uses only its server-hls fallback");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        let (url, _, _) = backend
+            .opened
+            .lock()
+            .expect("opened streams")
+            .as_ref()
+            .expect("opened fallback")
+            .clone();
+        assert!(url.ends_with("/index.m3u8"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn direct_http_open_failure_refreshes_once_to_server_hls() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let view = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                Some(9.0),
+            )
+            .await
+            .expect("direct-http falls back to server-hls");
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(view.position_seconds, 9.0);
+        let snapshot = service.status().await;
+        assert_eq!(snapshot.file_id, 42);
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_hls_replacement_ends_direct_recovery() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 2;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let error = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect_err("replacement failure is terminal");
+        assert_eq!(error.code, "player_media_load_failed");
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(service.status().await.file_id, 0);
+    }
+
+    #[tokio::test]
+    async fn direct_dash_does_not_refresh_when_server_hls_is_disabled() {
+        let tickets = Arc::new(FakeTickets::new(
+            vec![issuance_with_remaining(
+                direct_dash_transport(PlaybackStreamHeaders::default()),
+                vec![PlaybackTransportKind::ServerProxy],
+            )],
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        let error = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, false),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect_err("no eligible fallback");
+        assert_eq!(error.code, "player_media_load_failed");
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn server_proxy_does_not_probe_or_refresh_to_disabled_server_hls() {
+        let tickets = Arc::new(FakeTickets::new(
+            vec![issuance_with_remaining(
+                server_proxy_transport(),
+                vec![PlaybackTransportKind::ServerHls],
+            )],
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        *backend.fail_opens.lock().expect("fail count") = 1;
+        let probe = Arc::new(FakeProbe {
+            calls: AtomicUsize::new(0),
+            result: CapabilityProbeResult::Refreshable,
+        });
+        let service = PlaybackSessionService::new(backend.clone(), true);
+
+        let error = service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                probe.as_ref(),
+                PlaybackFeatures::new(true, true, false, false),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect_err("server-hls fallback is disabled");
+        assert_eq!(error.code, "player_media_load_failed");
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn media_failure_recovery_is_one_shot_and_advances_the_handle() {
+        let tickets = Arc::new(FakeTickets::new(
+            ticket_responses(vec![
+                issuance_with_remaining(
+                    direct_http_transport(),
+                    vec![PlaybackTransportKind::ServerHls],
+                ),
+                issuance_with_remaining(server_hls_transport(), Vec::new()),
+            ]),
+            Vec::new(),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let service = PlaybackSessionService::new(backend.clone(), true);
+        service
+            .start_with_capability_probe_and_features(
+                tickets.as_ref(),
+                &NoCapabilityProbe,
+                PlaybackFeatures::new(true, true, true, true),
+                "access",
+                "dev_1",
+                42,
+                None,
+            )
+            .await
+            .expect("initial direct playback");
+
+        let recovered = service
+            .recover_media_failure(tickets.as_ref(), "access")
+            .await
+            .expect("one recovery");
+        assert_eq!(recovered.file_id, 42);
+        assert!(service
+            .recover_media_failure(tickets.as_ref(), "access")
+            .await
+            .is_none());
+        assert_eq!(tickets.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

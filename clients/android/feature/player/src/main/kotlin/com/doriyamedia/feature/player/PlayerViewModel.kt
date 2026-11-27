@@ -1,0 +1,620 @@
+package com.doriyamedia.feature.player
+
+import android.app.Application
+import androidx.annotation.OptIn
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.doriyamedia.core.network.PlaybackTransportKind
+import com.doriyamedia.core.player.AcquiredPlayback
+import com.doriyamedia.core.player.PlaybackErrorInspector
+import com.doriyamedia.core.player.PlaybackErrorMapper
+import com.doriyamedia.core.player.PlaybackException as TicketPlaybackException
+import com.doriyamedia.core.player.PlaybackDataSourceFactory
+import com.doriyamedia.core.player.PlaybackMediaSourceFactory
+import com.doriyamedia.core.player.PlaybackTicketApi
+import com.doriyamedia.core.player.PlaybackTicketFlow
+import com.doriyamedia.core.player.PlaybackTrackSelector
+import com.doriyamedia.core.player.ProgressReporter
+import com.doriyamedia.core.player.ProgressSample
+import com.doriyamedia.core.player.ProgressWriteQueue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+interface PlayerProgressStore {
+  suspend fun read(fileId: Long): Double?
+  suspend fun write(fileId: Long, position: Double, duration: Double)
+}
+
+@OptIn(UnstableApi::class)
+class PlayerViewModel(
+  application: Application,
+  private val ticketApi: PlaybackTicketApi,
+  private val fileId: Long,
+  val title: String,
+  private val deviceId: String,
+  private val progressStore: PlayerProgressStore,
+  private val initialPositionMs: Long = 0,
+  renderersFactory: DefaultRenderersFactory? = null,
+  dataSourceFactory: PlaybackDataSourceFactory = PlaybackDataSourceFactory(application),
+  private val admittedTransports: List<PlaybackTransportKind> =
+    PlaybackTransportKind.SUPPORTED,
+) : AndroidViewModel(application) {
+  private val _state = MutableStateFlow(PlayerUiState())
+  val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+  private val ticketFlow = PlaybackTicketFlow(ticketApi)
+  private val trackSelector = DefaultTrackSelector(application)
+  private val trackTools: PlaybackTrackSelector
+  private val listener: Player.Listener
+  private val mediaSourceFactory = PlaybackMediaSourceFactory(
+    dataSourceFactory,
+  )
+  private val progress = ProgressReporter(fileId)
+  private val progressWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val progressWrites =
+    ProgressWriteQueue(progressWriteScope) { sample ->
+      progressStore.write(
+        sample.fileId,
+        sample.positionSeconds,
+        sample.durationSeconds,
+      )
+    }
+  private var current: AcquiredPlayback? = null
+  private var recoveryJob: Job? = null
+  private var tickerJob: Job? = null
+  private var closed = false
+  private var recovering = false
+  private var newTicketAttempts = 0
+  private val failedSubtitleIds = mutableSetOf<String>()
+  private val transportFailures = mutableMapOf<PlaybackTransportKind, Int>()
+  private val retriedSameTransport = mutableSetOf<PlaybackTransportKind>()
+  private var lastKnownPositionMs = initialPositionMs.coerceAtLeast(0)
+  private var lastKnownDurationMs = 0L
+
+  val player: ExoPlayer
+
+  init {
+    player = ExoPlayer.Builder(application)
+      .setTrackSelector(trackSelector)
+      .apply { renderersFactory?.let { this.setRenderersFactory(it) } }
+      .build()
+      .also { exo ->
+        listener = createListener()
+        exo.addListener(listener)
+        exo.playWhenReady = false
+      }
+    trackTools = PlaybackTrackSelector(player, trackSelector)
+    startTicker()
+    load()
+  }
+
+  fun load() {
+    if (closed) return
+    viewModelScope.launch {
+      _state.update {
+        it.copy(
+          phase = PlayerPhase.PREPARING,
+          errorCode = null,
+          errorMessage = null,
+          reauthRequired = false,
+          canRetry = false,
+        )
+      }
+      val resumeMs = resolveResumePosition()
+      try {
+        val transports = allowedTransports()
+        if (transports.isEmpty()) {
+          failPlaybackMessage(
+            code = "playback_disabled",
+            message = "服务器已关闭可用的播放方式。",
+            retryable = false,
+          )
+          return@launch
+        }
+        val acquired = ticketFlow.acquire(
+          fileId = fileId,
+          deviceId = deviceId,
+          preferredTransports = transports,
+        )
+        current = acquired
+        prepare(acquired, resumeMs, playWhenReady = true)
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: TicketPlaybackException) {
+        failTicket(error)
+      } catch (error: Throwable) {
+        failPlayback("playback_failed", error)
+      }
+    }
+  }
+
+  fun togglePlayPause() {
+    if (player.playbackState == Player.STATE_ENDED) {
+      player.seekTo(0)
+      player.play()
+      return
+    }
+    if (player.playWhenReady) {
+      player.pause()
+      flushProgress(force = true)
+    } else {
+      player.play()
+    }
+  }
+
+  fun seekTo(positionMs: Long) {
+    val duration = effectiveDurationMs()
+    val upper = if (duration > 0) duration else Long.MAX_VALUE
+    player.seekTo(positionMs.coerceIn(0, upper))
+    lastKnownPositionMs = player.currentPosition.coerceAtLeast(0)
+    flushProgress(force = true)
+    publishPosition()
+  }
+
+  fun pauseForBackground() {
+    if (player.playWhenReady) {
+      player.pause()
+      flushProgress(force = true)
+    }
+  }
+
+  fun retry() {
+    if (closed) return
+    current = null
+    transportFailures.clear()
+    retriedSameTransport.clear()
+    newTicketAttempts = 0
+    failedSubtitleIds.clear()
+    _state.update {
+      it.copy(
+        errorCode = null,
+        errorMessage = null,
+        reauthRequired = false,
+        canRetry = false,
+      )
+    }
+    load()
+  }
+
+  fun selectAudioTrack(id: String) {
+    if (trackTools.selectAudio(id)) refreshTracks()
+  }
+
+  fun selectSubtitle(id: String?) {
+    if (id == null) {
+      trackTools.disableText()
+      _state.update { it.copy(selectedSubtitle = null) }
+    } else if (trackTools.selectText(id)) {
+      _state.update { it.copy(selectedSubtitle = id) }
+    }
+  }
+
+  fun close() {
+    if (closed) return
+    closed = true
+    tickerJob?.cancel()
+    recoveryJob?.cancel()
+    captureAndPersist(force = true)
+    progressWrites.close()
+    player.removeListener(listener)
+    player.stop()
+    player.release()
+  }
+
+  override fun onCleared() {
+    close()
+    super.onCleared()
+  }
+
+  private suspend fun resolveResumePosition(): Long {
+    if (initialPositionMs > 0) return initialPositionMs
+    return runCatching {
+      val seconds = progressStore.read(fileId) ?: return 0L
+      if (!seconds.isFinite() || seconds <= 0.0) 0L else (seconds * 1000).toLong()
+    }.getOrDefault(0L)
+  }
+
+  private fun prepare(acquired: AcquiredPlayback, positionMs: Long, playWhenReady: Boolean) {
+    val playableTransport =
+      acquired.transport.copy(
+        subtitles =
+          acquired.transport.subtitles.filterNot { subtitle ->
+            subtitle.id in failedSubtitleIds
+          },
+      )
+    if (playableTransport.kind !in allowedTransports()) {
+      failPlaybackMessage(
+        code = "playback_disabled",
+        message = "服务器返回了未启用的播放方式。",
+        retryable = false,
+      )
+      return
+    }
+    val source = try {
+      mediaSourceFactory.create(playableTransport)
+    } catch (error: Throwable) {
+      failPlayback("source_setup_failed", error)
+      return
+    }
+    player.stop()
+    player.clearMediaItems()
+    player.setMediaSource(source)
+    player.prepare()
+    val bounded = positionMs.coerceAtLeast(0)
+    if (bounded > 0) player.seekTo(bounded)
+    player.playWhenReady = playWhenReady
+    _state.update {
+      it.copy(
+        phase = PlayerPhase.PREPARING,
+        transport = playableTransport.kind,
+        durationMs = (acquired.durationSeconds * 1000).toLong().coerceAtLeast(0),
+        errorCode = null,
+        errorMessage = null,
+        canRetry = false,
+        reauthRequired = false,
+        subtitleTracks = playableTransport.subtitles.map { subtitle -> subtitle.toOption() },
+      )
+    }
+    refreshTracks()
+  }
+
+  private fun handlePlaybackError(error: PlaybackException) {
+    if (closed) return
+    val currentValue = current
+    val httpStatus = PlaybackErrorInspector.httpStatusCode(error)
+    if (currentValue == null) {
+      failPlayback(PlaybackErrorMapper.publicCode(error.errorCode), error)
+      return
+    }
+    if (!recovering && recoverSubtitleOrDisable(error, currentValue)) return
+    if (recovering || !isRecoverable(error, httpStatus, currentValue)) {
+      failPlayback(PlaybackErrorMapper.publicCode(error.errorCode), error)
+      return
+    }
+    val position = lastKnownPositionMs.coerceAtLeast(player.currentPosition)
+    val wasPlaying = player.playWhenReady || player.isPlaying
+    recovering = true
+    _state.update {
+      it.copy(
+        phase = PlayerPhase.PREPARING,
+        errorCode = null,
+        errorMessage = "正在恢复播放…",
+        canRetry = false,
+      )
+    }
+    recoveryJob = viewModelScope.launch {
+      try {
+        val recovered = recover(currentValue, httpStatus)
+        if (recovered != null) {
+          current = recovered
+          prepare(recovered, position, playWhenReady = wasPlaying)
+        } else {
+          failPlayback("playback_recovery_exhausted", error)
+        }
+      } catch (failure: CancellationException) {
+        throw failure
+      } catch (failure: TicketPlaybackException) {
+        failTicket(failure)
+      } catch (failure: Throwable) {
+        failPlayback("playback_recovery_failed", failure)
+      } finally {
+        recovering = false
+      }
+    }
+  }
+
+  private fun recoverSubtitleOrDisable(
+    error: PlaybackException,
+    current: AcquiredPlayback,
+  ): Boolean {
+    val disabledIds =
+      subtitleFailureIds(
+        failedUrl = PlaybackErrorInspector.failingUrl(error),
+        parserFailure = PlaybackErrorInspector.isSubtitleParserFailure(error),
+        subtitles = current.transport.subtitles,
+        alreadyFailed = failedSubtitleIds,
+      )
+    if (disabledIds.isEmpty()) return false
+    failedSubtitleIds += disabledIds
+    val position = lastKnownPositionMs.coerceAtLeast(player.currentPosition).coerceAtLeast(0)
+    val wasPlaying = player.playWhenReady || player.isPlaying
+    recovering = true
+    _state.update { state ->
+      state.copy(
+        phase = PlayerPhase.PREPARING,
+        errorCode = null,
+        errorMessage = null,
+        canRetry = false,
+        subtitleTracks =
+          state.subtitleTracks.filterNot { option ->
+            disabledIds.any { id -> subtitleIdMatches(option.id, id) }
+          },
+        selectedSubtitle =
+          state.selectedSubtitle?.takeUnless { selected ->
+            disabledIds.any { id -> subtitleIdMatches(selected, id) }
+          },
+      )
+    }
+    recoveryJob = viewModelScope.launch {
+      try {
+        prepare(current, position, playWhenReady = wasPlaying)
+      } finally {
+        recovering = false
+      }
+    }
+    return true
+  }
+
+  private fun isRecoverable(
+    error: PlaybackException,
+    httpStatus: Int?,
+    current: AcquiredPlayback,
+  ): Boolean {
+    if (httpStatus == 403 || httpStatus == 410) return true
+    if (
+      current.transport.kind == PlaybackTransportKind.DIRECT_HTTP &&
+      (error.errorCodeName.startsWith("ERROR_CODE_IO_") ||
+        error.errorCodeName == "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED")
+    ) {
+      return current.remainingTransports.isNotEmpty() ||
+        transportFailures.getOrDefault(current.transport.kind, 0) < 1
+    }
+    return false
+  }
+
+  private suspend fun recover(
+    current: AcquiredPlayback,
+    httpStatus: Int?,
+  ): AcquiredPlayback? {
+    transportFailures[current.transport.kind] =
+      transportFailures.getOrDefault(current.transport.kind, 0) + 1
+    return try {
+      val refreshed = ticketFlow.refresh(current.ticketId)
+      ensureAdvanced(current, refreshed)
+      refreshed
+    } catch (error: TicketPlaybackException) {
+      if (error.requestNewTicket && newTicketAttempts < 1) {
+        newTicketAttempts++
+        val preferred = buildList {
+          addAll(
+            current.remainingTransports.filter {
+              it != current.transport.kind && it in allowedTransports()
+            },
+          )
+          if (current.transport.kind in allowedTransports()) {
+            add(current.transport.kind)
+          }
+        }.distinct()
+        val renewed = ticketFlow.acquire(
+          fileId = fileId,
+          deviceId = deviceId,
+          preferredTransports = preferred.ifEmpty { allowedTransports() },
+        )
+        transportFailures.clear()
+        renewed
+      } else {
+        throw error
+      }
+    }
+  }
+
+  private fun ensureAdvanced(
+    previous: AcquiredPlayback,
+    next: AcquiredPlayback,
+  ) {
+    if (next.ticketId != previous.ticketId) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "播放票据身份发生变化，请重新播放。",
+      )
+    }
+    if (next.transport.kind == PlaybackTransportKind.DIRECT_DASH) {
+      throw TicketPlaybackException(
+        code = "unsupported_media",
+        message = "当前版本不支持 direct-dash 合流。",
+      )
+    }
+    if (next.transport.kind == previous.transport.kind) {
+      if (!retriedSameTransport.add(next.transport.kind)) {
+        throw TicketPlaybackException(
+          code = "protocol_error",
+          message = "播放方式无法恢复。",
+        )
+      }
+      return
+    }
+    if (next.transport.kind !in previous.remainingTransports ||
+      next.transport.kind !in allowedTransports()
+    ) {
+      throw TicketPlaybackException(
+        code = "protocol_error",
+        message = "回退播放方式没有前进。",
+      )
+    }
+  }
+
+  private fun failTicket(error: TicketPlaybackException) {
+    _state.update {
+      it.copy(
+        phase = PlayerPhase.ERROR,
+        errorCode = error.code,
+        errorMessage = error.message,
+        reauthRequired = error.reauthRequired,
+        canRetry = !error.reauthRequired,
+      )
+    }
+  }
+
+  private fun allowedTransports(): List<PlaybackTransportKind> =
+    admittedTransports
+      .filter { it in PlaybackTransportKind.SUPPORTED }
+      .distinct()
+
+  private fun failPlayback(code: String, error: Throwable) {
+    val message = when (code) {
+      "network" -> "网络不可用，请检查连接后重试。"
+      "http_status" -> "媒体请求被拒绝，播放授权可能已过期。"
+      "not_found" -> "媒体文件不存在或授权已过期。"
+      "unsupported_media" -> "当前设备无法播放该媒体格式。"
+      "source_setup_failed" -> "播放地址无效或服务器返回了不完整的数据。"
+      else -> "播放失败，请稍后重试。"
+    }
+    failPlaybackMessage(code, message, retryable = true)
+  }
+
+  private fun failPlaybackMessage(code: String, message: String, retryable: Boolean) {
+    _state.update {
+      it.copy(
+        phase = PlayerPhase.ERROR,
+        playing = false,
+        errorCode = code,
+        errorMessage = message,
+        canRetry = retryable,
+      )
+    }
+  }
+
+  private fun startTicker() {
+    tickerJob = viewModelScope.launch {
+      while (isActive) {
+        delay(500)
+        if (player.playbackState == Player.STATE_READY ||
+          player.playbackState == Player.STATE_BUFFERING
+        ) {
+          lastKnownPositionMs = player.currentPosition.coerceAtLeast(0)
+          lastKnownDurationMs = effectiveDurationMs()
+          publishPosition()
+          captureAndPersist(force = false)
+        }
+      }
+    }
+  }
+
+  private fun publishPosition() {
+    _state.update {
+      it.copy(
+        positionMs = lastKnownPositionMs,
+        durationMs = lastKnownDurationMs.coerceAtLeast(0),
+        playing = player.isPlaying,
+      )
+    }
+  }
+
+  private fun captureAndPersist(force: Boolean) {
+    val duration = effectiveDurationMs()
+    if (duration <= 0 || lastKnownPositionMs < 0) return
+    val sample = if (force) {
+      progress.flush(lastKnownPositionMs, duration)
+    } else {
+      progress.observe(lastKnownPositionMs, duration)
+    } ?: return
+    persist(sample)
+  }
+
+  private fun flushProgress(force: Boolean) {
+    lastKnownPositionMs = player.currentPosition.coerceAtLeast(0)
+    lastKnownDurationMs = effectiveDurationMs()
+    captureAndPersist(force)
+  }
+
+  private fun persist(sample: ProgressSample) {
+    if (sample.positionMs <= 0) return
+    progressWrites.submit(sample)
+  }
+
+  private fun effectiveDurationMs(): Long {
+    val playerDuration = player.duration
+    if (playerDuration > 0 && playerDuration != C.TIME_UNSET) return playerDuration
+    val fromTicket = (_state.value.durationMs).coerceAtLeast(0)
+    return fromTicket
+  }
+
+  private fun refreshTracks() {
+    val audio = trackTools.audioOptions().map { option ->
+      TrackOption(
+        id = option.id,
+        label = option.label,
+        language = option.language,
+        selected = option.selected,
+      )
+    }
+    val text = trackTools.textOptions()
+    _state.update { current ->
+      current.copy(
+        audioTracks = audio,
+        selectedAudioTrack = audio.firstOrNull { track -> track.selected }?.id,
+        subtitleTracks = reconcileSubtitleTracks(current.subtitleTracks, text),
+        selectedSubtitle = resolveSelectedSubtitle(text, current.selectedSubtitle),
+      )
+    }
+  }
+
+  private fun createListener(): Player.Listener =
+    object : Player.Listener {
+    override fun onPlaybackStateChanged(playbackState: Int) {
+      val phase = when (playbackState) {
+        Player.STATE_IDLE -> PlayerPhase.IDLE
+        Player.STATE_BUFFERING -> PlayerPhase.BUFFERING
+        Player.STATE_READY -> if (player.isPlaying) PlayerPhase.READY else PlayerPhase.PAUSED
+        Player.STATE_ENDED -> PlayerPhase.READY
+        else -> PlayerPhase.IDLE
+      }
+      if (playbackState == Player.STATE_READY) {
+        lastKnownDurationMs = effectiveDurationMs()
+        if (lastKnownPositionMs == 0L) lastKnownPositionMs = player.currentPosition
+        refreshTracks()
+      }
+      if (playbackState == Player.STATE_ENDED) {
+        lastKnownPositionMs = effectiveDurationMs()
+        flushProgress(force = true)
+      }
+      _state.update {
+        it.copy(
+          phase = phase,
+          playing = player.isPlaying,
+          positionMs = lastKnownPositionMs,
+          durationMs = effectiveDurationMs(),
+        )
+      }
+    }
+
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+      _state.update {
+        it.copy(
+          playing = isPlaying,
+          phase = when {
+            isPlaying -> PlayerPhase.READY
+            player.playbackState == Player.STATE_BUFFERING -> PlayerPhase.BUFFERING
+            player.playbackState == Player.STATE_READY -> PlayerPhase.PAUSED
+            else -> it.phase
+          },
+        )
+      }
+    }
+
+    override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+      refreshTracks()
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+      handlePlaybackError(error)
+    }
+    }
+}

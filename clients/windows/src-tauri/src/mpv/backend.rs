@@ -91,6 +91,7 @@ struct BackendState {
     machine: PlayerStateMachine,
     file_id: i64,
     duration_seconds: f64,
+    last_position_seconds: f64,
     volume: f64,
     subtitles: Vec<SubtitleState>,
     subtitle_error_code: Option<String>,
@@ -106,6 +107,7 @@ impl BackendState {
             machine,
             file_id,
             duration_seconds: 0.0,
+            last_position_seconds: 0.0,
             volume: DEFAULT_VOLUME,
             subtitles: Vec::new(),
             subtitle_error_code: None,
@@ -124,6 +126,7 @@ impl BackendState {
         }
         self.machine.stop();
         self.duration_seconds = 0.0;
+        self.last_position_seconds = 0.0;
         self.subtitles.clear();
         self.subtitle_error_code = None;
         let view = self.view();
@@ -155,7 +158,11 @@ impl BackendState {
         PlaybackView {
             state: state.to_owned(),
             file_id: self.file_id,
-            position_seconds: snapshot.position_seconds.unwrap_or(0.0).max(0.0),
+            position_seconds: if snapshot.state == PlayerState::Error {
+                self.last_position_seconds
+            } else {
+                snapshot.position_seconds.unwrap_or(0.0).max(0.0)
+            },
             duration_seconds: snapshot
                 .duration_seconds
                 .filter(|duration| duration.is_finite() && *duration > 0.0)
@@ -165,8 +172,43 @@ impl BackendState {
             volume: snapshot.volume.unwrap_or(self.volume).clamp(0.0, 130.0),
             subtitles: self.subtitles.iter().map(SubtitleState::view).collect(),
             subtitle_error_code: self.subtitle_error_code.clone(),
+            media_failed: snapshot.state == PlayerState::Error,
             error_code: snapshot.last_error_code.map(str::to_owned),
         }
+    }
+
+    fn read_number(&mut self, property: &str) -> Result<Option<f64>, BackendError> {
+        let (value, events) = self
+            .runtime
+            .as_mut()
+            .ok_or(BackendError::Exited)?
+            .request_property_with_events(property)
+            .map_err(map_runtime_error)?;
+        for event in events {
+            self.machine.apply_event(event);
+        }
+        let value = value.and_then(|value| value.as_f64());
+        if property == "time-pos" {
+            if let Some(position) =
+                value.filter(|position| position.is_finite() && *position >= 0.0)
+            {
+                self.last_position_seconds = position;
+            }
+        }
+        Ok(value)
+    }
+
+    fn read_bool(&mut self, property: &str) -> Result<Option<bool>, BackendError> {
+        let (value, events) = self
+            .runtime
+            .as_mut()
+            .ok_or(BackendError::Exited)?
+            .request_property_with_events(property)
+            .map_err(map_runtime_error)?;
+        for event in events {
+            self.machine.apply_event(event);
+        }
+        Ok(value.and_then(|value| value.as_bool()))
     }
 }
 
@@ -190,13 +232,10 @@ impl MpvBackend {
     }
 
     fn refresh_metrics(state: &mut BackendState) -> Result<(), BackendError> {
-        let Some(runtime) = state.runtime.as_mut() else {
-            return Err(BackendError::Exited);
-        };
-        let position = read_number(runtime, "time-pos")?;
-        let duration = read_number(runtime, "duration")?;
-        let paused = read_bool(runtime, "pause")?;
-        let volume = read_number(runtime, "volume")?;
+        let position = state.read_number("time-pos")?;
+        let duration = state.read_number("duration")?;
+        let paused = state.read_bool("pause")?;
+        let volume = state.read_number("volume")?;
         state.machine.update_metrics(PlaybackMetrics {
             position_seconds: position,
             duration_seconds: duration,
@@ -207,10 +246,7 @@ impl MpvBackend {
     }
 
     fn ensure_runtime_alive(state: &mut BackendState) -> Result<(), BackendError> {
-        let Some(runtime) = state.runtime.as_mut() else {
-            return Err(BackendError::Exited);
-        };
-        runtime.ping().map_err(map_runtime_error)
+        state.read_bool("pause").map(|_| ())
     }
 }
 
@@ -359,9 +395,7 @@ impl PlayerBackend for MpvBackend {
                 PlaybackCommand::Play
             }
             PlaybackControlCommand::TogglePause => {
-                let paused =
-                    read_bool(state.runtime.as_mut().ok_or(BackendError::Exited)?, "pause")?
-                        .unwrap_or(false);
+                let paused = state.read_bool("pause")?.unwrap_or(false);
                 state
                     .runtime
                     .as_mut()
@@ -375,11 +409,7 @@ impl PlayerBackend for MpvBackend {
                 }
             }
             PlaybackControlCommand::Seek => {
-                let current = read_number(
-                    state.runtime.as_mut().ok_or(BackendError::Exited)?,
-                    "time-pos",
-                )?
-                .unwrap_or(0.0);
+                let current = state.read_number("time-pos")?.unwrap_or(0.0);
                 let target = value.ok_or(BackendError::Rejected)?;
                 let delta = target - current;
                 state
@@ -449,6 +479,20 @@ impl PlayerBackend for MpvBackend {
                     .runtime
                     .as_mut()
                     .ok_or(BackendError::Exited)?
+                    .command(&[
+                        json!("set_property"),
+                        json!("http-header-fields"),
+                        json!([]),
+                    ])
+                    .is_err()
+                {
+                    state.subtitle_error_code = Some(SUBTITLE_LOAD_FAILED.to_owned());
+                    return Ok(state.view());
+                }
+                if state
+                    .runtime
+                    .as_mut()
+                    .ok_or(BackendError::Exited)?
                     .command(&command)
                     .is_err()
                 {
@@ -483,6 +527,7 @@ impl PlayerBackend for MpvBackend {
                 volume: DEFAULT_VOLUME,
                 subtitles: Vec::new(),
                 subtitle_error_code: None,
+                media_failed: true,
                 error_code: Some("player_state_unavailable".to_owned()),
             };
         };
@@ -583,20 +628,6 @@ impl Drop for MpvBackend {
     }
 }
 
-fn read_number(runtime: &mut MpvRuntime, property: &str) -> Result<Option<f64>, BackendError> {
-    let value = runtime
-        .request_property(property)
-        .map_err(map_runtime_error)?;
-    Ok(value.and_then(|value| value.as_f64()))
-}
-
-fn read_bool(runtime: &mut MpvRuntime, property: &str) -> Result<Option<bool>, BackendError> {
-    let value = runtime
-        .request_property(property)
-        .map_err(map_runtime_error)?;
-    Ok(value.and_then(|value| value.as_bool()))
-}
-
 fn map_runtime_error(error: MpvError) -> BackendError {
     match error {
         MpvError::ExecutableMissing | MpvError::InvalidExecutablePath => BackendError::NotInstalled,
@@ -674,6 +705,16 @@ fn attach_subtitle(
         subtitle.unavailable_code = Some(SUBTITLE_UNSUPPORTED.to_owned());
         return Err(SUBTITLE_UNSUPPORTED.to_owned());
     }
+    runtime
+        .command(&[
+            json!("set_property"),
+            json!("http-header-fields"),
+            json!([]),
+        ])
+        .map_err(|_| {
+            subtitle.unavailable_code = Some(SUBTITLE_LOAD_FAILED.to_owned());
+            SUBTITLE_LOAD_FAILED.to_owned()
+        })?;
     runtime.command(&command).map_err(|_| {
         subtitle.unavailable_code = Some(SUBTITLE_LOAD_FAILED.to_owned());
         SUBTITLE_LOAD_FAILED.to_owned()
@@ -684,9 +725,8 @@ fn attach_subtitle(
 
 fn map_track_confirmation_error(error: MpvError) -> BackendError {
     match error {
-        MpvError::MediaLoadFailed | MpvError::MediaAudioLoadFailed => {
-            BackendError::MediaDecodeFailed
-        }
+        MpvError::MediaLoadFailed => BackendError::MediaDecodeFailed,
+        MpvError::MediaAudioLoadFailed => BackendError::MediaLoadFailed,
         other => map_runtime_error(other),
     }
 }
@@ -723,6 +763,7 @@ mod tests {
         pause: bool,
         fail_command: Option<&'static str>,
         commands: Arc<std::sync::Mutex<Vec<Vec<serde_json::Value>>>>,
+        events: Arc<std::sync::Mutex<Vec<crate::player::ipc::MpvEvent>>>,
     }
 
     impl crate::player::ipc::IpcConnection for TestIpc {
@@ -750,7 +791,7 @@ mod tests {
             };
             Ok(IpcReply {
                 data,
-                events: Vec::new(),
+                events: std::mem::take(&mut *self.events.lock().expect("events")),
             })
         }
 
@@ -765,6 +806,17 @@ mod tests {
     fn running_backend_with_subtitles(
         subtitles: Vec<SubtitleState>,
         fail_command: Option<&'static str>,
+    ) -> (
+        MpvBackend,
+        Arc<std::sync::Mutex<Vec<Vec<serde_json::Value>>>>,
+    ) {
+        running_backend_with_subtitles_and_events(subtitles, fail_command, Vec::new())
+    }
+
+    fn running_backend_with_subtitles_and_events(
+        subtitles: Vec<SubtitleState>,
+        fail_command: Option<&'static str>,
+        events: Vec<crate::player::ipc::MpvEvent>,
     ) -> (
         MpvBackend,
         Arc<std::sync::Mutex<Vec<Vec<serde_json::Value>>>>,
@@ -798,6 +850,7 @@ mod tests {
                 pause: false,
                 fail_command,
                 commands: commands.clone(),
+                events: Arc::new(std::sync::Mutex::new(events)),
             }),
             RuntimeTimeouts {
                 startup: std::time::Duration::from_millis(10),
@@ -897,7 +950,7 @@ mod tests {
         );
         assert_eq!(
             map_track_confirmation_error(MpvError::MediaAudioLoadFailed),
-            BackendError::MediaDecodeFailed
+            BackendError::MediaLoadFailed
         );
         assert_eq!(
             map_track_confirmation_error(MpvError::Exited),
@@ -1117,6 +1170,31 @@ mod tests {
         assert!(!serialized.to_string().contains("subtitle-sessions"));
 
         let commands = commands.lock().expect("commands");
+        let clear_index = commands
+            .iter()
+            .position(|command| {
+                command
+                    == &vec![
+                        serde_json::json!("set_property"),
+                        serde_json::json!("http-header-fields"),
+                        serde_json::json!([]),
+                    ]
+            })
+            .expect("subtitle must clear inherited stream headers");
+        let sub_add_index = commands
+            .iter()
+            .position(|command| {
+                command
+                    == &vec![
+                        serde_json::json!("sub-add"),
+                        serde_json::json!(
+                            "https://media.example.invalid/api/v1/playback/subtitle-sessions/ss_abcdefghijklmnopqrstuv/subtitle.vtt"
+                        ),
+                        serde_json::json!("select"),
+                    ]
+            })
+            .expect("sub-add command");
+        assert!(clear_index < sub_add_index);
         assert!(commands.iter().any(|command| {
             command == &vec![
                 serde_json::json!("sub-add"),
@@ -1182,6 +1260,26 @@ mod tests {
         assert!(commands.lock().expect("commands").iter().any(|command| {
             command.first().and_then(serde_json::Value::as_str) == Some("sub-add")
         }));
+    }
+
+    #[test]
+    fn snapshot_applies_async_media_errors_for_one_shot_recovery() {
+        let (backend, _) = running_backend_with_subtitles_and_events(
+            Vec::new(),
+            None,
+            vec![crate::player::ipc::MpvEvent::EndFile(
+                crate::player::ipc::EndFileReason::Error,
+            )],
+        );
+
+        let view = backend.snapshot();
+        assert_eq!(view.state, "failed");
+        assert!(view.media_failed);
+        assert_eq!(view.position_seconds, 12.0);
+        assert_eq!(
+            view.error_code.as_deref(),
+            Some(crate::player::state::PlayerError::MediaLoadFailed.code())
+        );
     }
 
     #[test]

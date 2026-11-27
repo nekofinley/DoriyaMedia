@@ -35,4 +35,6 @@ rootProject.name = "DoriyaMediaAndroid"
 include(":app")
 include(":core:network")
 include(":core:security")
+include(":core:player")
 include(":feature:library")
+include(":feature:player")
