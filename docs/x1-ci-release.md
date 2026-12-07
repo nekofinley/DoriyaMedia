@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | 服务端 | `vX.Y.Z` | git tag，构建时 `-ldflags "-X main.version=<tag>"` 注入（源码里只有 `dev`） | 无源码常量可对；tag 必须三段数字 |
 | Windows | `windows-vX.Y.Z` | `clients/windows/src-tauri/tauri.conf.json` 的 `version` | `tauri.conf.json` = `Cargo.toml [package] version` = `Cargo.lock` 中 `doriyamedia-windows` 条目；且等于 tag |
-| Android | `android-vX.Y.Z` | `clients/android/app/build.gradle.kts` 中 `clientVersionName` 的默认值（`doriyaVersionName` 的 fallback） | 默认值 = tag；`CLIENT_VERSION` 必须由该变量派生；`versionCode` 为正整数 |
+| Android | `android-vX.Y.Z` | `clients/android/build.gradle.kts` 中 `clientVersionName` 的默认值（`doriyaVersionName` 的 fallback） | 默认值 = tag；`app` 与 `core:network` 的 `CLIENT_VERSION` 均由该变量派生；`versionCode` 为正整数 |
 
 `scripts/check-release-version.ps1` 实现上述校验：
 
@@ -74,14 +74,15 @@
 
 理由：
 
-- 一个工具覆盖 Go 二进制、Rust 二进制和目录扫描，三种产物用同一条命令、同一种格式；
-- CI 只需 `anchore/sbom-action/download-syft@v0` 把二进制放进 PATH，不需要改客户端的构建脚本
-  （Android 用 CycloneDX Gradle 插件就要改 `clients/android` 的构建文件，超出 X1 的文件归属）；
-- CycloneDX 是发布消费方最容易校验的格式，和 `SHA256SUMS` 一起放在 Release 里。
+- 一个工具覆盖 Go 二进制、Cargo/pnpm 锁文件和 Gradle lockfile，三种产物输出统一 CycloneDX JSON 格式；
+- CI 只需 `anchore/sbom-action/download-syft@v0` 把二进制放进 PATH，无需在 `clients/android` 引入额外 Gradle 插件；
+- 每个发布 job 生成后都会校验 `components | length > 0`，防止空 SBOM 静默通过。
 
-局限（已知并接受）：`syft dir:dist` 对安装包/APK 这类归档只能目录级扫描，
-能列出打包进产物的二进制与库，但不保证与运行时加载的依赖 100% 对应；
-后续若要精确到 APK 内的 Maven 依赖，应在 A4 的构建里加 CycloneDX Gradle 插件。
+扫描输入（避免直接扫打包后的压缩归档导致空清单）：
+
+- 服务端：交叉编译后的 `doriyamedia` 二进制（含 Go buildinfo）+ `webui/pnpm-lock.yaml`；
+- Windows：`clients/windows/src-tauri/Cargo.lock` + `clients/windows/pnpm-lock.yaml` + `webui/pnpm-lock.yaml`；
+- Android：CI 通过临时 `--init-script` 导出 `:app` 的 `releaseRuntimeClasspath` 到 `gradle.lockfile`，再交给 `syft` 生成 Maven 依赖清单。
 
 ## 5. 签名与 secrets
 
@@ -106,6 +107,26 @@
 - `sign-release.ps1` / `publish-windows-update.ps1` 只输出签名状态与证书指纹，不输出密钥材料。
 
 ## 6. 验证
+
+### GitHub Actions 实跑（2026-12-08）
+
+在 `nekofinley/DoriyaMedia` 远端已跑通全部 4 个 workflow（Node 24 runner，零 Node 20 deprecation 告警）：
+
+| Workflow | Run ID | 结果 | 关键产出 / 覆盖 |
+| --- | --- | --- | --- |
+| `ci.yml` | `47884150387` | 通过（1m35s） | 服务端 `go vet` / `go test` / `linux/amd64` 构建 + 协议 fixture 校验 |
+| `client-windows.yml` | `47884150394` | 通过（8m51s） | WebUI + Windows 前端 + `fmt`/`clippy`/`cargo test` + debug NSIS 产物 |
+| `client-android.yml` | `47889110116` | 通过 | `android`（lint/单测/debug APK，4m45s）+ `android-release`（release APK/AAB，2m40s，无 secret 时按预期跳过签名） |
+| `release.yml` (`kind=server`, dry-run) | `47889110645` | 通过 | 4 平台归档 + SBOM（`linux_*` 141 项 / 164 KB，`windows_amd64` 143 项 / 166 KB） |
+| `release.yml` (`kind=windows`, dry-run) | `47889116837` | 通过（4m07s） | NSIS 安装包 + `doriyamedia-windows.exe` + SBOM（605 项 / 763 KB） |
+| `release.yml` (`kind=android`, dry-run) | `47889123425` | 通过（4m59s） | 未签名 APK/AAB + `mapping.txt` + SBOM（137 项 / 167 KB） |
+
+实跑暴露并修复了两个问题：
+
+1. `android-actions/setup-android@v3` 默认请求已下线的 `tools` 包导致失败；已改为直接使用 `ubuntu-latest` 预装的 `cmdline-tools/latest/bin/sdkmanager`，并将 `setup-java` 升至 `v5`、`setup-gradle` 升至 `v6`。
+2. 原 `syft dir:dist` 扫打包后归档只产出 400 B / 1.2 KB 的空 SBOM；已改为按 §4 的依赖输入扫描并强制断言 `components > 0`。
+
+### 本机验证
 
 本机（Windows 11）已执行：
 
@@ -141,11 +162,11 @@ actionlint -no-color ci.yml client-windows.yml client-android.yml release.yml   
 
 | 项 | 状态 |
 | --- | --- |
-| 真实 tag 触发三种发布 | 未跑（本地无 GitHub Actions） |
+| 真实 tag 触发三种发布（创建 GitHub Release + `SHA256SUMS` 上传） | 未跑（`workflow_dispatch` 空跑已验证三条构建与 SBOM 路径） |
 | Windows 真实证书签名 + 时间戳 | 未跑（无证书；自签名流程已在 W4 验证） |
 | Android 真实 keystore 注入签名 | 未跑（无 keystore） |
-| `sdkmanager "platforms;android-37.0"` 在 runner 上可用 | 未验证，依赖 A4 的选择 |
-| SBOM 对 APK/AAB 的覆盖精度 | 目录级，见 §4 |
+| `sdkmanager "platforms;android-37.0"` 在 runner 上可用 | 已验证（通过 runner 预装 `sdkmanager` 安装成功） |
+| `android-release` environment 审批保护 | 首次运行已自动创建 environment，仍需在仓库设置里配审批人与生产 secrets |
 | syft 版本 | 用 `download-syft@v0` 取最新，未 pin 具体版本（可后续改为 `syft-version` 输入） |
 
 ## 8. 回滚
