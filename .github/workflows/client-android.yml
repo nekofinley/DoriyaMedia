@@ -63,7 +63,7 @@ jobs:
             "build-tools;${ANDROID_BUILD_TOOLS}"
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Check Android release version defaults
         working-directory: .
@@ -122,7 +122,7 @@ jobs:
             "build-tools;${ANDROID_BUILD_TOOLS}"
 
       - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare release keystore
         if: ${{ env.HAS_ANDROID_SIGNING == 'true' }}

@@ -195,9 +195,23 @@ jobs:
         shell: bash
         env:
           NAME: ${{ matrix.name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          syft "dir:dist" -o "cyclonedx-json=dist/sbom-${NAME}.cdx.json"
+          ver="${TAG:-dev}"
+          bin="build/doriyamedia"
+          [ -f "build/doriyamedia.exe" ] && bin="build/doriyamedia.exe"
+          rm -rf sbom-src
+          mkdir -p sbom-src/webui
+          cp "$bin" sbom-src/
+          cp webui/pnpm-lock.yaml sbom-src/webui/
+          syft "dir:sbom-src" \
+            --source-name "doriyamedia-server-${NAME}" \
+            --source-version "$ver" \
+            -o "cyclonedx-json=dist/sbom-${NAME}.cdx.json"
+          count=$(jq '.components | length' "dist/sbom-${NAME}.cdx.json")
+          echo "SBOM components (${NAME}): ${count}"
+          test "$count" -gt 0
           ls -lh "dist/sbom-${NAME}.cdx.json"
 
       - uses: actions/upload-artifact@v7
@@ -300,9 +314,28 @@ jobs:
         uses: anchore/sbom-action/download-syft@v0
 
       - name: Generate SBOM (CycloneDX)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          syft "dir:dist" -o "cyclonedx-json=dist/sbom-windows.cdx.json"
+          if (Test-Path sbom-src) { Remove-Item -Recurse -Force sbom-src }
+          New-Item -ItemType Directory -Force -Path sbom-src/src-tauri, sbom-src/windows, sbom-src/webui | Out-Null
+          Copy-Item clients/windows/src-tauri/Cargo.lock sbom-src/src-tauri/
+          Copy-Item clients/windows/pnpm-lock.yaml sbom-src/windows/
+          Copy-Item webui/pnpm-lock.yaml sbom-src/webui/
+          $ver = if ($env:RELEASE_VERSION) {
+            $env:RELEASE_VERSION
+          } else {
+            (Get-Content clients/windows/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          }
+          syft "dir:sbom-src" `
+            --source-name "doriyamedia-windows" `
+            --source-version "$ver" `
+            -o "cyclonedx-json=dist/sbom-windows.cdx.json"
+          $sbom = Get-Content dist/sbom-windows.cdx.json -Raw | ConvertFrom-Json
+          $count = @($sbom.components).Count
+          Write-Host "SBOM components (windows): $count"
+          if ($count -le 0) { throw 'Windows SBOM contains 0 components' }
           Get-ChildItem dist/sbom-windows.cdx.json | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v7
@@ -345,7 +378,7 @@ jobs:
             "build-tools;36.0.0"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Check version consistency
         run: pwsh ./scripts/check-release-version.ps1 -Tag "${{ needs.prepare.outputs.tag }}" -Platform android
@@ -389,9 +422,50 @@ jobs:
         uses: anchore/sbom-action/download-syft@v0
 
       - name: Generate SBOM (CycloneDX)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          syft "dir:dist" -o "cyclonedx-json=dist/sbom-android.cdx.json"
+          ver="${RELEASE_VERSION:-dev}"
+          rm -rf sbom-src
+          mkdir -p sbom-src
+          cat > "$RUNNER_TEMP/export-lockfile.init.gradle" <<'EOF'
+          allprojects { proj ->
+            if (proj.path == ':app') {
+              proj.tasks.register('exportReleaseLockfile') {
+                doLast {
+                  def outPath = System.getenv('LOCKFILE_OUT')
+                  def conf = proj.configurations.named('releaseRuntimeClasspath').get()
+                  def lines = conf.incoming.resolutionResult.allComponents
+                    .collect { it.id }
+                    .findAll { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+                    .collect { "${it.group}:${it.module}:${it.version}=releaseRuntimeClasspath" }
+                    .unique()
+                    .sort()
+                  def outFile = new File(outPath)
+                  outFile.parentFile.mkdirs()
+                  outFile.text = ([
+                    '# This is a Gradle generated file for dependency locking.',
+                    '# Manual edits can break the build and are not advised.',
+                    '# This file is expected to be part of source control.',
+                  ] + lines + ['empty=']).join('\n') + '\n'
+                }
+              }
+            }
+          }
+          EOF
+          LOCKFILE_OUT="$PWD/sbom-src/gradle.lockfile" \
+            clients/android/gradlew -p clients/android \
+            --no-daemon --no-configuration-cache \
+            --init-script "$RUNNER_TEMP/export-lockfile.init.gradle" \
+            :app:exportReleaseLockfile
+          syft "dir:sbom-src" \
+            --source-name "doriyamedia-android" \
+            --source-version "$ver" \
+            -o "cyclonedx-json=dist/sbom-android.cdx.json"
+          count=$(jq '.components | length' dist/sbom-android.cdx.json)
+          echo "SBOM components (android): ${count}"
+          test "$count" -gt 0
           ls -lh dist/sbom-android.cdx.json
 
       - uses: actions/upload-artifact@v7
