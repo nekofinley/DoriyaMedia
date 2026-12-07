@@ -68,9 +68,9 @@ feature flag 急停 direct-http/direct-dash/libmpv，而不是要求用户卸载
 
 `.github/workflows/client-android.yml` 的检查 job 名为 `android`：
 
-- JDK：Temurin 17（`actions/setup-java@v4`）；
-- SDK：`android-actions/setup-android@v3`，显式安装
-  `platforms;android-37.0` 与 `build-tools;36.0.0`；
+- JDK：Temurin 17（`actions/setup-java@v5`）；
+- SDK：直接使用 `ubuntu-latest` 预装的 Android `sdkmanager`，显式安装
+  `platform-tools`、`platforms;android-37.0` 与 `build-tools;36.0.0`；
 - PR/main：`lintDebug`、全模块 `testDebugUnitTest`、`assembleDebug`；
 - 签名在独立的 `android-release` job，只在 push 到 `main` 时运行，并经过
   `android-release` environment 审批；
