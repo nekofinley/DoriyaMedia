@@ -27,7 +27,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -51,6 +50,7 @@ import com.doriyamedia.feature.library.ui.Palette
 fun PlayerScreen(
   model: PlayerViewModel,
   onBack: () -> Unit,
+  onStop: () -> Unit,
   onReauth: () -> Unit,
   onEnterPictureInPicture: (() -> Boolean)? = null,
   pictureInPicture: Boolean = false,
@@ -60,9 +60,6 @@ fun PlayerScreen(
   var dragPosition by remember { mutableFloatStateOf(0f) }
 
   BackHandler(onBack = onBack)
-  DisposableEffect(model) {
-    onDispose { model.close() }
-  }
 
   if (pictureInPicture) {
     Box(
@@ -110,6 +107,12 @@ fun PlayerScreen(
             .padding(4.dp),
         )
       }
+      Text(
+        "停止",
+        style = MaterialTheme.typography.labelMedium,
+        color = Palette.Text2,
+        modifier = Modifier.clickable(onClick = onStop).padding(4.dp),
+      )
     }
 
     if (state.engineFallbackReason != null) {
@@ -119,6 +122,31 @@ fun PlayerScreen(
         color = Palette.Warn,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
       )
+    }
+    state.subtitleNotice?.let { notice ->
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          notice,
+          style = MaterialTheme.typography.bodySmall,
+          color = Palette.Warn,
+          modifier = Modifier.weight(1f),
+        )
+        Text(
+          "关闭",
+          style = MaterialTheme.typography.labelMedium,
+          color = Palette.Text2,
+          modifier =
+            Modifier
+              .clickable { model.dismissSubtitleNotice() }
+              .padding(8.dp),
+        )
+      }
     }
 
     Box(

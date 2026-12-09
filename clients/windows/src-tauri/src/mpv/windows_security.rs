@@ -1,4 +1,5 @@
-//! Windows process, pipe, and Job Object isolation for the mpv sidecar.
+//! Windows process, pipe, Job Object, and AppContainer isolation for the mpv
+//! sidecar.
 //!
 //! This is a deliberately reduced port of the W0 security module. It keeps
 //! only the mechanisms needed by the isolated runtime: a current-user pipe,
@@ -21,14 +22,21 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE,
     ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
-    ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PATH_NOT_FOUND, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    AddAccessAllowedAceEx, EqualSid, GetAce, GetKernelObjectSecurity, GetLengthSid,
-    GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
-    IsValidSid, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenSessionId, TokenUser,
-    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, FreeSid, GetAce, GetKernelObjectSecurity,
+    GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorOwner, TokenCapabilities, TokenIsAppContainer, TokenSessionId, TokenUser,
+    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACCESS_ALLOWED_ACE,
+    ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
@@ -37,7 +45,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -52,12 +60,118 @@ use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE;
+pub(crate) const APP_CONTAINER_NAME: &str = "DoriyaMedia.MpvPlayer.PublicInternet.v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProcessSandbox {
+    AppContainerInternetOnly,
+    JobRestricted,
+    Unrestricted,
+}
+
+pub(crate) struct AppContainerProfile {
+    sid: Vec<u8>,
+    internet_sid: Vec<u8>,
+}
+
+impl AppContainerProfile {
+    pub(crate) fn create_or_derive() -> Result<Self, PipeError> {
+        let capability_kinds = app_container_capability_kinds();
+        let internet_sid = well_known_sid(capability_kinds[0])?;
+        let capabilities = app_container_capabilities(&internet_sid);
+        let name = wide_null(OsStr::new(APP_CONTAINER_NAME));
+        let mut raw_sid: PSID = null_mut();
+        // SAFETY: All strings are NUL-terminated; the capability array and its
+        // SID storage stay live for the call. The returned SID is owned by the
+        // caller and freed below.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                capabilities.as_ptr(),
+                // Only InternetClient is granted. PrivateNetworkClientServer
+                // is deliberately absent and is checked on the child token
+                // after CreateProcessW.
+                capability_kinds.len() as u32,
+                &mut raw_sid,
+            )
+        };
+        if hr < 0 {
+            // SAFETY: The profile name is NUL-terminated and raw_sid receives
+            // a profile SID owned by the caller.
+            let hr =
+                unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut raw_sid) };
+            if hr < 0 {
+                return Err(PipeError::Security);
+            }
+        }
+        if raw_sid.is_null() || unsafe { IsValidSid(raw_sid) } == 0 {
+            if !raw_sid.is_null() {
+                unsafe {
+                    FreeSid(raw_sid);
+                }
+            }
+            return Err(PipeError::Security);
+        }
+        // SAFETY: The SID is valid and the length is reported by the OS.
+        let length = unsafe { GetLengthSid(raw_sid) } as usize;
+        if length == 0 {
+            unsafe {
+                FreeSid(raw_sid);
+            }
+            return Err(PipeError::Security);
+        }
+        // SAFETY: The SID storage is valid for `length` bytes.
+        let sid = unsafe { std::slice::from_raw_parts(raw_sid.cast::<u8>(), length) }.to_vec();
+        // SAFETY: SIDs returned by the AppContainer profile APIs must be
+        // released with FreeSid, not LocalFree.
+        unsafe {
+            FreeSid(raw_sid);
+        }
+        Ok(Self { sid, internet_sid })
+    }
+
+    pub(crate) fn sid(&self) -> &[u8] {
+        &self.sid
+    }
+}
+
+const SE_GROUP_ENABLED: u32 = 4;
+
+fn app_container_capability_kinds() -> [windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE; 1] {
+    [WinCapabilityInternetClientSid]
+}
+
+fn app_container_capabilities(internet_sid: &[u8]) -> [SID_AND_ATTRIBUTES; 1] {
+    [SID_AND_ATTRIBUTES {
+        Sid: internet_sid.as_ptr().cast_mut().cast(),
+        Attributes: SE_GROUP_ENABLED,
+    }]
+}
+
+fn well_known_sid(
+    kind: windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE,
+) -> Result<Vec<u8>, PipeError> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    // SAFETY: The output buffer is SECURITY_MAX_SID_SIZE and `length` is
+    // initialized to its size, as required by CreateWellKnownSid.
+    if unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut length) } == 0
+        || length == 0
+        || length > SECURITY_MAX_SID_SIZE
+    {
+        return Err(PipeError::Security);
+    }
+    Ok(sid[..length as usize].to_vec())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PipeError {
@@ -78,6 +192,8 @@ impl SidecarChild {
         environment: &[(OsString, OsString)],
         stdin: File,
         job: &JobObject,
+        sandbox: ProcessSandbox,
+        app_container: Option<&AppContainerProfile>,
     ) -> io::Result<Self> {
         let command_line = build_command_line(program, arguments)?;
         let environment_block = build_environment_block(environment)?;
@@ -107,12 +223,13 @@ impl SidecarChild {
             inherited_stdin.as_raw_handle(),
             inherited_nul.as_raw_handle(),
         ];
-        let job_handles = [job.handle.as_raw_handle()];
-
+        let attribute_count = 1u32
+            + u32::from(sandbox != ProcessSandbox::Unrestricted)
+            + u32::from(app_container.is_some());
         let mut attribute_size = 0usize;
         // SAFETY: A null list is the documented size probe.
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut attribute_size);
+            InitializeProcThreadAttributeList(null_mut(), attribute_count, 0, &mut attribute_size);
         }
         if attribute_size == 0 {
             return Err(io::Error::last_os_error());
@@ -121,29 +238,65 @@ impl SidecarChild {
         let mut attribute_storage = vec![0usize; attribute_words];
         let attribute_list = attribute_storage.as_mut_ptr().cast::<c_void>();
         // SAFETY: The storage is pointer-aligned and has the queried size.
-        if unsafe { InitializeProcThreadAttributeList(attribute_list, 2, 0, &mut attribute_size) }
-            == 0
+        if unsafe {
+            InitializeProcThreadAttributeList(
+                attribute_list,
+                attribute_count,
+                0,
+                &mut attribute_size,
+            )
+        } == 0
         {
             return Err(io::Error::last_os_error());
         }
         let attribute_list = ProcThreadAttributeList {
             pointer: attribute_list,
         };
-        // SAFETY: The attribute list is live, and the job handle slice stays
-        // valid through CreateProcessW below.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                attribute_list.pointer,
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                job_handles.as_ptr().cast::<c_void>(),
-                size_of::<[HANDLE; 1]>(),
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        if sandbox != ProcessSandbox::Unrestricted {
+            let job_handles = [job.handle.as_raw_handle()];
+            // SAFETY: The attribute list is live, and the job handle slice
+            // stays valid through CreateProcessW below.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attribute_list.pointer,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    job_handles.as_ptr().cast::<c_void>(),
+                    size_of::<[HANDLE; 1]>(),
+                    null_mut(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut security_capabilities = SECURITY_CAPABILITIES::default();
+        let mut capability_attributes = Vec::new();
+        if let Some(app_container) = app_container {
+            capability_attributes.push(SID_AND_ATTRIBUTES {
+                Sid: app_container.internet_sid.as_ptr().cast_mut().cast(),
+                Attributes: SE_GROUP_ENABLED,
+            });
+            security_capabilities.AppContainerSid = app_container.sid.as_ptr().cast_mut().cast();
+            security_capabilities.Capabilities = capability_attributes.as_mut_ptr();
+            security_capabilities.CapabilityCount = capability_attributes.len() as u32;
+            // SAFETY: The capability array and both SID buffers stay live
+            // through CreateProcessW.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attribute_list.pointer,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                    (&security_capabilities as *const SECURITY_CAPABILITIES).cast::<c_void>(),
+                    size_of::<SECURITY_CAPABILITIES>(),
+                    null_mut(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         // SAFETY: The attribute list is live and both handles stay valid.
         if unsafe {
@@ -212,6 +365,12 @@ impl SidecarChild {
         self.process.as_raw_handle()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pid(&self) -> u32 {
+        // SAFETY: The process handle is live.
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.process.as_raw_handle()) }
+    }
+
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         // SAFETY: The process handle is live.
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
@@ -239,6 +398,10 @@ impl super::runtime::SupervisedChild for SidecarChild {
 
     fn kill(&mut self) -> io::Result<()> {
         SidecarChild::kill(self)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid())
     }
 }
 
@@ -379,13 +542,20 @@ pub(crate) struct NamedPipeServer {
 }
 
 impl NamedPipeServer {
-    pub(crate) fn create(path: &Path, user_sid: &[u8]) -> Result<Self, PipeError> {
+    pub(crate) fn create(
+        path: &Path,
+        user_sid: &[u8],
+        app_container_sid: Option<&[u8]>,
+    ) -> Result<Self, PipeError> {
         if user_sid.is_empty() || unsafe { IsValidSid(sid_ptr(user_sid)) } == 0 {
             return Err(PipeError::Security);
         }
 
-        let acl_size =
-            size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + user_sid.len();
+        let second_sid = app_container_sid.unwrap_or_default();
+        let acl_size = size_of::<ACL>()
+            + (size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()) * 2
+            + user_sid.len()
+            + (!second_sid.is_empty()) as usize * second_sid.len();
         let acl_words = acl_size.div_ceil(size_of::<u32>());
         let mut acl_storage = vec![0u32; acl_words];
         let acl = acl_storage.as_mut_ptr().cast::<ACL>();
@@ -400,6 +570,17 @@ impl NamedPipeServer {
                     0,
                     PIPE_CLIENT_ACCESS,
                     sid_ptr(user_sid),
+                ) == 0
+            {
+                return Err(PipeError::Security);
+            }
+            if !second_sid.is_empty()
+                && AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    0,
+                    PIPE_CLIENT_ACCESS,
+                    sid_ptr(second_sid),
                 ) == 0
             {
                 return Err(PipeError::Security);
@@ -454,7 +635,7 @@ impl NamedPipeServer {
 
         // SAFETY: CreateNamedPipeW returned a new owned handle.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
-        verify_pipe_dacl(&handle, user_sid)?;
+        verify_pipe_dacl(&handle, user_sid, app_container_sid)?;
 
         Ok(Self {
             handle,
@@ -475,22 +656,6 @@ impl NamedPipeServer {
         let event = unsafe { OwnedHandle::from_raw_handle(raw_event) };
         overlapped.hEvent = event.as_raw_handle();
 
-        // SAFETY: The server is live and the OVERLAPPED storage remains live
-        // until the pending operation is completed or reaped.
-        let connect_result =
-            unsafe { ConnectNamedPipe(self.handle.as_raw_handle(), &mut overlapped) };
-        let mut connect_pending = false;
-        if connect_result == 0 {
-            let error = unsafe { GetLastError() };
-            if error == ERROR_IO_PENDING {
-                connect_pending = true;
-            } else {
-                // ERROR_PIPE_CONNECTED means a different same-user endpoint
-                // won the single-instance race. Fail closed instead of waiting.
-                return Err(PipeError::Connect);
-            }
-        }
-
         let wide_path = self
             .path
             .as_os_str()
@@ -510,18 +675,35 @@ impl NamedPipeServer {
             )
         };
         if raw_client == INVALID_HANDLE_VALUE {
-            if connect_pending {
-                cancel_and_reap(self.handle.as_raw_handle(), &overlapped);
-            }
             return Err(PipeError::Connect);
         }
         // SAFETY: CreateFileW returned a new owned handle.
         let client = unsafe { File::from_raw_handle(raw_client) };
 
+        // Connect only after the loopback client exists. With an overlapped
+        // server handle, ConnectNamedPipe can otherwise complete the pending
+        // event synchronously in CreateFileW and leave this side waiting on an
+        // event that will never be signaled again.
+        // SAFETY: The server and OVERLAPPED storage remain live until the
+        // operation completes or is reaped.
+        let connect_result =
+            unsafe { ConnectNamedPipe(self.handle.as_raw_handle(), &mut overlapped) };
+        let mut connect_pending = false;
+        if connect_result == 0 {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_IO_PENDING {
+                connect_pending = true;
+            } else if error != ERROR_PIPE_CONNECTED {
+                drop(client);
+                return Err(PipeError::Connect);
+            }
+        }
+
         if connect_pending {
             // SAFETY: The event belongs to this pending ConnectNamedPipe call.
             if unsafe { WaitForSingleObject(event.as_raw_handle(), timeout_millis) } != 0 {
                 cancel_and_reap(self.handle.as_raw_handle(), &overlapped);
+                drop(client);
                 return Err(PipeError::Connect);
             }
             let mut transferred = 0u32;
@@ -535,6 +717,7 @@ impl NamedPipeServer {
                 )
             } == 0
             {
+                drop(client);
                 return Err(PipeError::Connect);
             }
         }
@@ -709,7 +892,7 @@ pub(crate) struct JobObject {
 }
 
 impl JobObject {
-    pub(crate) fn new_kill_on_close() -> Result<Self, PipeError> {
+    pub(crate) fn new_for_policy(sandbox: ProcessSandbox) -> Result<Self, PipeError> {
         // SAFETY: A null name creates an unnamed job with default security.
         let raw_handle = unsafe { CreateJobObjectW(null(), null()) };
         if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
@@ -722,6 +905,12 @@ impl JobObject {
         };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if sandbox != ProcessSandbox::Unrestricted {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            // One process: mpv itself. Any attempted child process is rejected
+            // before it can run.
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        }
 
         // SAFETY: `limits` is correctly sized and lives through the call.
         if unsafe {
@@ -732,7 +921,7 @@ impl JobObject {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         } == 0
-            || !job.kill_on_close_enabled()?
+            || !job.limits_enabled(sandbox)?
         {
             return Err(PipeError::Security);
         }
@@ -757,7 +946,7 @@ impl JobObject {
         Ok(())
     }
 
-    fn kill_on_close_enabled(&self) -> Result<bool, PipeError> {
+    fn limits_enabled(&self, sandbox: ProcessSandbox) -> Result<bool, PipeError> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: `limits` is correctly sized and writable.
         if unsafe {
@@ -773,7 +962,15 @@ impl JobObject {
             return Err(PipeError::Security);
         }
 
-        Ok(limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        if flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0 {
+            return Ok(false);
+        }
+        if sandbox == ProcessSandbox::Unrestricted {
+            return Ok(flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS == 0);
+        }
+        Ok(flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+            && limits.BasicLimitInformation.ActiveProcessLimit == 1)
     }
 }
 
@@ -799,6 +996,108 @@ pub(crate) fn verify_process_identity(
         return Err(PipeError::Identity);
     }
     Ok(())
+}
+
+pub(crate) fn verify_process_sandbox(
+    child: &SidecarChild,
+    expected: ProcessSandbox,
+) -> Result<(), PipeError> {
+    let mut in_job = 0i32;
+    if expected != ProcessSandbox::Unrestricted
+        && (unsafe { IsProcessInJob(child.as_raw_handle(), null_mut(), &mut in_job) } == 0
+            || in_job == 0)
+    {
+        return Err(PipeError::Identity);
+    }
+    let token = process_token(child.as_raw_handle())?;
+    let mut is_app_container = 0u32;
+    let mut returned = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIsAppContainer,
+            (&mut is_app_container as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(PipeError::Identity);
+    }
+    if (expected == ProcessSandbox::AppContainerInternetOnly) != (is_app_container != 0) {
+        return Err(PipeError::Identity);
+    }
+    if expected == ProcessSandbox::AppContainerInternetOnly {
+        let capabilities = token_capability_sids(token.as_raw_handle())?;
+        let internet = well_known_sid(WinCapabilityInternetClientSid)?;
+        let private_network = well_known_sid(WinCapabilityPrivateNetworkClientServerSid)?;
+        if capabilities.len() != 1
+            || !capabilities
+                .iter()
+                .any(|capability| sids_equal(capability, &internet))
+            || capabilities
+                .iter()
+                .any(|capability| sids_equal(capability, &private_network))
+        {
+            return Err(PipeError::Identity);
+        }
+    } else if is_app_container != 0 {
+        return Err(PipeError::Identity);
+    }
+    Ok(())
+}
+
+fn token_capability_sids(token: HANDLE) -> Result<Vec<Vec<u8>>, PipeError> {
+    let mut required = 0u32;
+    // SAFETY: A zero-length probe is the documented size query.
+    unsafe {
+        GetTokenInformation(token, TokenCapabilities, null_mut(), 0, &mut required);
+    }
+    if required == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return Err(PipeError::Identity);
+    }
+    let words = (required as usize).div_ceil(size_of::<usize>());
+    let mut storage = vec![0usize; words];
+    // SAFETY: The storage is pointer-aligned and at least `required` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenCapabilities,
+            storage.as_mut_ptr().cast::<c_void>(),
+            required,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(PipeError::Identity);
+    }
+    // SAFETY: GetTokenInformation populated an aligned TOKEN_GROUPS.
+    let groups = unsafe { &*storage.as_ptr().cast::<TOKEN_GROUPS>() };
+    let group_sids = groups.Groups.as_ptr();
+    let mut result = Vec::with_capacity(groups.GroupCount as usize);
+    for index in 0..groups.GroupCount as usize {
+        // SAFETY: GroupCount entries are present in the returned structure.
+        let sid = unsafe { (*group_sids.add(index)).Sid };
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err(PipeError::Identity);
+        }
+        // SAFETY: The SID is valid and its length is reported by the OS.
+        let length = unsafe { GetLengthSid(sid) } as usize;
+        if length == 0 {
+            return Err(PipeError::Identity);
+        }
+        // SAFETY: The SID storage is valid for `length` bytes.
+        result.push(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) }.to_vec());
+    }
+    Ok(result)
+}
+
+fn sids_equal(left: &[u8], right: &[u8]) -> bool {
+    !left.is_empty()
+        && !right.is_empty()
+        && unsafe { IsValidSid(sid_ptr(left)) } != 0
+        && unsafe { IsValidSid(sid_ptr(right)) } != 0
+        && unsafe { EqualSid(sid_ptr(left), sid_ptr(right)) } != 0
 }
 
 fn current_process_token() -> Result<OwnedHandle, PipeError> {
@@ -881,7 +1180,11 @@ fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, PipeError> {
     Ok(result)
 }
 
-fn verify_pipe_dacl(pipe: &OwnedHandle, expected_user_sid: &[u8]) -> Result<(), PipeError> {
+fn verify_pipe_dacl(
+    pipe: &OwnedHandle,
+    expected_user_sid: &[u8],
+    expected_app_container_sid: Option<&[u8]>,
+) -> Result<(), PipeError> {
     let mut required = 0u32;
     // SAFETY: A zero-length probe is the documented size query.
     unsafe {
@@ -928,7 +1231,12 @@ fn verify_pipe_dacl(pipe: &OwnedHandle, expected_user_sid: &[u8]) -> Result<(), 
     }
 
     // SAFETY: `dacl` points into the live self-relative descriptor.
-    if unsafe { (*dacl).AceCount } != 1 {
+    let expected_aces = if expected_app_container_sid.is_some() {
+        2
+    } else {
+        1
+    };
+    if unsafe { (*dacl).AceCount } != expected_aces {
         return Err(PipeError::Security);
     }
 
@@ -952,9 +1260,87 @@ fn verify_pipe_dacl(pipe: &OwnedHandle, expected_user_sid: &[u8]) -> Result<(), 
         return Err(PipeError::Security);
     }
 
+    if let Some(expected_app_container_sid) = expected_app_container_sid {
+        let mut ace = null_mut::<c_void>();
+        // SAFETY: The ACL has a second allow ACE at index one.
+        if unsafe { GetAce(dacl, 1, &mut ace) } == 0 || ace.is_null() {
+            return Err(PipeError::Security);
+        }
+        // SAFETY: The ACE type is checked before its fields are used.
+        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        if u32::from(allowed.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || allowed.Header.AceFlags != 0
+            || allowed.Mask != PIPE_CLIENT_ACCESS
+        {
+            return Err(PipeError::Security);
+        }
+        let ace_sid = addr_of!(allowed.SidStart).cast_mut().cast::<c_void>();
+        if unsafe { EqualSid(ace_sid, sid_ptr(expected_app_container_sid)) } == 0 {
+            return Err(PipeError::Security);
+        }
+    }
+
     Ok(())
 }
 
 fn sid_ptr(sid: &[u8]) -> PSID {
     sid.as_ptr().cast_mut().cast::<c_void>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        app_container_capabilities, app_container_capability_kinds, well_known_sid, JobObject,
+        ProcessSandbox, SE_GROUP_ENABLED,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, IsValidSid, WinCapabilityInternetClientSid,
+        WinCapabilityPrivateNetworkClientServerSid,
+    };
+
+    #[test]
+    fn app_container_capability_is_exactly_internet_client() {
+        let kinds = app_container_capability_kinds();
+        assert_eq!(kinds, [WinCapabilityInternetClientSid]);
+        assert!(!kinds.contains(&WinCapabilityPrivateNetworkClientServerSid));
+        let sid = well_known_sid(kinds[0]).expect("internet capability SID");
+        let capabilities = app_container_capabilities(&sid);
+        assert_eq!(capabilities.len(), 1);
+        assert_eq!(capabilities[0].Attributes, SE_GROUP_ENABLED);
+        assert_ne!(unsafe { IsValidSid(capabilities[0].Sid) }, 0);
+        assert_ne!(
+            unsafe { EqualSid(capabilities[0].Sid, sid.as_ptr().cast_mut().cast()) },
+            0
+        );
+        let private = well_known_sid(WinCapabilityPrivateNetworkClientServerSid)
+            .expect("private-network capability SID");
+        assert_eq!(
+            unsafe { EqualSid(capabilities[0].Sid, private.as_ptr().cast_mut().cast()) },
+            0
+        );
+    }
+
+    #[test]
+    fn rollback_policy_does_not_claim_job_or_appcontainer() {
+        assert_ne!(ProcessSandbox::Unrestricted, ProcessSandbox::JobRestricted);
+        assert_ne!(
+            ProcessSandbox::Unrestricted,
+            ProcessSandbox::AppContainerInternetOnly
+        );
+    }
+
+    #[test]
+    fn job_limits_match_the_process_sandbox_policy() {
+        let restricted = JobObject::new_for_policy(ProcessSandbox::JobRestricted)
+            .expect("create restricted Job Object");
+        assert!(restricted
+            .limits_enabled(ProcessSandbox::JobRestricted)
+            .expect("query restricted Job limits"));
+
+        let unrestricted = JobObject::new_for_policy(ProcessSandbox::Unrestricted)
+            .expect("create rollback Job Object");
+        assert!(unrestricted
+            .limits_enabled(ProcessSandbox::Unrestricted)
+            .expect("query rollback Job limits"));
+    }
 }

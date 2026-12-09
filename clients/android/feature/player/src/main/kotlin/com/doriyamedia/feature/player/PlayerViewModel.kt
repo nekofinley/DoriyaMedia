@@ -117,9 +117,11 @@ class PlayerViewModel(
       )
     }
   private var current: AcquiredPlayback? = null
+  private var loadJob: Job? = null
   private var recoveryJob: Job? = null
   private var tickerJob: Job? = null
   private var closed = false
+  private var stopPrepared = false
   private var recovering = false
   private var newTicketAttempts = 0
   private val failedSubtitleIds = mutableSetOf<String>()
@@ -127,6 +129,7 @@ class PlayerViewModel(
   private val retriedSameTransport = mutableSetOf<PlaybackTransportKind>()
   private var lastKnownPositionMs = initialPositionMs.coerceAtLeast(0)
   private var lastKnownDurationMs = 0L
+  private var externalStopHandler: (() -> Unit)? = null
 
   val player: ExoPlayer
   private var mediaSession: MediaSession? = null
@@ -160,7 +163,8 @@ class PlayerViewModel(
 
   fun load() {
     if (closed) return
-    viewModelScope.launch {
+    loadJob?.cancel()
+    loadJob = viewModelScope.launch {
       _state.update {
         it.copy(
           phase = PlayerPhase.PREPARING,
@@ -171,6 +175,9 @@ class PlayerViewModel(
         )
       }
       val resumeMs = resolveResumePosition()
+      if (closed) {
+        return@launch
+      }
       try {
         val transports = allowedTransports()
         if (transports.isEmpty()) {
@@ -186,16 +193,28 @@ class PlayerViewModel(
           deviceId = deviceId,
           preferredTransports = transports,
         )
+        if (closed) return@launch
         current = acquired
         prepare(acquired, resumeMs, playWhenReady = true)
       } catch (error: CancellationException) {
         throw error
       } catch (error: TicketPlaybackException) {
+        if (closed) {
+          return@launch
+        }
         failTicket(error)
       } catch (error: Throwable) {
+        if (closed) {
+          return@launch
+        }
         failPlayback("playback_failed", error)
       }
     }
+  }
+
+  private fun cancelLoading() {
+    loadJob?.cancel()
+    loadJob = null
   }
 
   fun togglePlayPause() {
@@ -241,6 +260,7 @@ class PlayerViewModel(
         errorMessage = null,
         reauthRequired = false,
         canRetry = false,
+        subtitleNotice = null,
       )
     }
     load()
@@ -259,16 +279,50 @@ class PlayerViewModel(
     }
   }
 
-  fun close() {
-    if (closed) return
-    closed = true
+  fun dismissSubtitleNotice() {
+    _state.update { it.copy(subtitleNotice = null) }
+  }
+
+  /** Binds the owner release path used by a system/notification Stop command. */
+  fun setExternalStopHandler(handler: (() -> Unit)?) {
+    externalStopHandler = handler
+  }
+
+  /**
+   * Persists the final position and pauses immediately. close() may follow
+   * synchronously while the submitted progress write drains on the IO scope.
+   */
+  fun prepareForStop() {
+    if (closed || stopPrepared) return
+    stopPrepared = true
+    cancelLoading()
+    flushProgress(force = true)
     tickerJob?.cancel()
     recoveryJob?.cancel()
     runCatching {
       connectivityManager?.unregisterNetworkCallback(networkCallback)
     }
-    captureAndPersist(force = true)
+    runCatching {
+      if (player.playWhenReady) player.pause()
+    }
+  }
+
+  fun close() {
+    if (closed) return
+    closed = true
+    cancelLoading()
+    tickerJob?.cancel()
+    recoveryJob?.cancel()
+    if (!stopPrepared) {
+      // A ViewModel destroyed while the user is still on the player screen
+      // (for example Activity finish) must not drop the final position.
+      stopPrepared = true
+      runCatching { flushProgress(force = true) }
+    }
     progressWrites.close()
+    runCatching {
+      connectivityManager?.unregisterNetworkCallback(networkCallback)
+    }
     player.removeListener(listener)
     mediaSession?.let { session ->
       runCatching { playbackSessionHost?.detach(session) }
@@ -345,14 +399,39 @@ class PlayerViewModel(
       return
     }
     if (!recovering && recoverSubtitleOrDisable(error, currentValue)) return
+    if (httpStatus == 416) {
+      failPlaybackMessage(
+        code = "source_setup_failed",
+        message = "媒体数据范围无效，无法继续播放。",
+        retryable = true,
+      )
+      return
+    }
     if (
       !recovering &&
-        currentValue.transport.kind == PlaybackTransportKind.DIRECT_DASH &&
-        expectedFallback(currentValue) == null
+        httpStatus == null &&
+        isDecodeFailure(error)
+    ) {
+      if (
+        currentValue.transport.kind !in DIRECT_TRANSPORTS ||
+          expectedFallback(currentValue, allowServerProxy = false) == null
+      ) {
+        failPlaybackMessage(
+          code = "unsupported_media",
+          message = decodeFailureMessage(currentValue.transport.kind),
+          retryable = true,
+        )
+        return
+      }
+    }
+    if (
+      !recovering &&
+        currentValue.transport.kind !in DIRECT_TRANSPORTS &&
+        expectedFallback(currentValue, allowServerProxy = false) == null
     ) {
       failPlaybackMessage(
         code = "fallback_unavailable",
-        message = "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。",
+        message = "当前播放方式失败，服务器未提供可用的 server-HLS 转码回退。",
         retryable = true,
       )
       return
@@ -369,6 +448,7 @@ class PlayerViewModel(
         phase = PlayerPhase.PREPARING,
         errorCode = null,
         errorMessage = "正在恢复播放…",
+        subtitleNotice = null,
         canRetry = false,
       )
     }
@@ -406,6 +486,7 @@ class PlayerViewModel(
       )
     if (disabledIds.isEmpty()) return false
     failedSubtitleIds += disabledIds
+    val notice = subtitleFailureNotice(disabledIds)
     val position = lastKnownPositionMs.coerceAtLeast(player.currentPosition).coerceAtLeast(0)
     val wasPlaying = player.playWhenReady || player.isPlaying
     recovering = true
@@ -414,6 +495,7 @@ class PlayerViewModel(
         phase = PlayerPhase.PREPARING,
         errorCode = null,
         errorMessage = null,
+        subtitleNotice = notice?.let(::sanitizedTextNotice) ?: state.subtitleNotice,
         canRetry = false,
         subtitleTracks =
           state.subtitleTracks.filterNot { option ->
@@ -441,19 +523,15 @@ class PlayerViewModel(
     current: AcquiredPlayback,
   ): Boolean {
     if (httpStatus == 403 || httpStatus == 410) return true
-    if (current.transport.kind == PlaybackTransportKind.DIRECT_DASH) {
-      // A merged DASH pair can fail in either stream (HTTP, demuxing or
-      // decoding). Windows treats any failed open as a direct-dash failure and
-      // uses the server-HLS fallback, so match that once-only policy here.
-      return expectedFallback(current) != null
-    }
-    if (
-      current.transport.kind == PlaybackTransportKind.DIRECT_HTTP &&
-      (error.errorCodeName.startsWith("ERROR_CODE_IO_") ||
-        error.errorCodeName == "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED")
-    ) {
-      return current.remainingTransports.isNotEmpty() ||
-        transportFailures.getOrDefault(current.transport.kind, 0) < 1
+    if (current.transport.kind in DIRECT_TRANSPORTS) {
+      // A direct stream can fail during HTTP open, demuxing or decoding.
+      // Only server-HLS can change the codec; never offer server-proxy for a
+      // decode/unsupported-format failure.
+      return expectedFallback(
+        current,
+        allowServerProxy =
+          httpStatus == null && !isDecodeFailure(error),
+      ) != null
     }
     return false
   }
@@ -462,13 +540,13 @@ class PlayerViewModel(
     current: AcquiredPlayback,
     httpStatus: Int?,
   ): AcquiredPlayback? {
-    val expected = expectedFallback(current)
-    if (current.transport.kind == PlaybackTransportKind.DIRECT_DASH && expected == null) {
-      throw TicketPlaybackException(
-        code = "fallback_unavailable",
-        message = "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。",
+    val expected =
+      expectedFallback(
+        current,
+        allowServerProxy =
+          current.transport.kind !in DIRECT_TRANSPORTS ||
+            httpStatus != null,
       )
-    }
     transportFailures[current.transport.kind] =
       transportFailures.getOrDefault(current.transport.kind, 0) + 1
     return try {
@@ -519,6 +597,7 @@ class PlayerViewModel(
         phase = PlayerPhase.PREPARING,
         errorCode = null,
         errorMessage = "网络已恢复，正在续播…",
+        subtitleNotice = null,
         canRetry = false,
       )
     }
@@ -536,6 +615,9 @@ class PlayerViewModel(
             preferredTransports = networkRecoveryPreference(previous),
           )
         }
+      if (closed) {
+        return
+      }
       current = recovered
       transportFailures.clear()
       retriedSameTransport.clear()
@@ -544,8 +626,14 @@ class PlayerViewModel(
     } catch (failure: CancellationException) {
       throw failure
     } catch (failure: TicketPlaybackException) {
+      if (closed) {
+        return
+      }
       failTicket(failure)
     } catch (failure: Throwable) {
+      if (closed) {
+        return
+      }
       failPlayback("network_recovery_failed", failure)
     } finally {
       recovering = false
@@ -615,13 +703,17 @@ class PlayerViewModel(
       )
     }
     if (next.transport.kind == previous.transport.kind) {
-      if (
-        previous.transport.kind == PlaybackTransportKind.DIRECT_DASH ||
-          (httpStatus != 403 && httpStatus != 410)
-      ) {
+      if (previous.transport.kind in DIRECT_TRANSPORTS) {
+        if (httpStatus != 403 && httpStatus != 410) {
+          throw TicketPlaybackException(
+            code = "fallback_unavailable",
+            message = directFallbackUnavailableMessage(previous.transport.kind),
+          )
+        }
+      } else if (httpStatus != 403 && httpStatus != 410) {
         throw TicketPlaybackException(
           code = "protocol_error",
-          message = "direct-dash 不能原地刷新，必须回退到 server-HLS。",
+          message = "播放方式不能原地刷新。",
         )
       }
       if (!retriedSameTransport.add(next.transport.kind)) {
@@ -632,7 +724,13 @@ class PlayerViewModel(
       }
       return
     }
-    val expected = expectedFallback(previous)
+    val expected =
+      expectedFallback(
+        previous,
+        allowServerProxy =
+          previous.transport.kind !in DIRECT_TRANSPORTS ||
+            httpStatus != null,
+      )
     if (
       expected == null ||
         next.transport.kind != expected ||
@@ -673,10 +771,16 @@ class PlayerViewModel(
       .filter { it in PlaybackTransportKind.ORDERED_WITH_DASH_MERGE }
       .distinct()
 
-  private fun expectedFallback(current: AcquiredPlayback): PlaybackTransportKind? =
+  private fun expectedFallback(
+    current: AcquiredPlayback,
+    allowServerProxy: Boolean = true,
+  ): PlaybackTransportKind? =
     PlaybackTransportPolicy.expectedFallback(
       issued = current.transport.kind,
-      remaining = current.remainingTransports,
+      remaining =
+        current.remainingTransports.filter {
+          allowServerProxy || it != PlaybackTransportKind.SERVER_PROXY
+        },
       allowed = allowedTransports(),
       serverHlsEnabled = PlaybackTransportKind.SERVER_HLS in allowedTransports(),
     )
@@ -691,26 +795,11 @@ class PlayerViewModel(
       val builder =
         MediaSession.Builder(getApplication<Application>(), player).apply {
           setCallback(
-            object : MediaSession.Callback {
-              override fun onConnect(
-                session: MediaSession,
-                controller: MediaSession.ControllerInfo,
-              ): MediaSession.ConnectionResult {
-                val allowed =
-                  MediaControllerPolicy.allows(
-                    packageName = controller.packageName,
-                    uid = controller.uid,
-                    ownUid = Process.myUid(),
-                    ownPackageName = getApplication<Application>().packageName,
-                    isTrusted = controller.isTrusted,
-                  )
-                return if (allowed) {
-                  super.onConnect(session, controller)
-                } else {
-                  MediaSession.ConnectionResult.reject()
-                }
-              }
-            },
+            PlaybackSessionCallback(
+              ownUid = Process.myUid(),
+              ownPackageName = getApplication<Application>().packageName,
+              onStop = { externalStopHandler?.invoke() },
+            ),
           )
           if (launchIntent != null) {
             setSessionActivity(
@@ -734,12 +823,31 @@ class PlayerViewModel(
       "not_found" -> "媒体文件不存在或授权已过期。"
       "unsupported_media" -> "当前设备无法播放该媒体格式。"
       "source_setup_failed" -> "播放地址无效或服务器返回了不完整的数据。"
-      "fallback_unavailable" -> "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。"
+      "fallback_unavailable" -> "当前播放方式失败，服务器未提供可用的 server-HLS 转码回退。"
       else -> "播放失败，请稍后重试。"
     }
     failPlaybackMessage(code, message, retryable = true)
   }
 
+  private fun isDecodeFailure(error: PlaybackException): Boolean =
+    playbackErrorNeedsDecodeFallback(error.errorCode)
+
+  private fun decodeFailureMessage(kind: PlaybackTransportKind): String =
+    decodeFailureNotice(kind, fallbackAvailable = false)
+      ?: "当前设备无法播放该媒体格式。"
+
+  private fun directFallbackUnavailableMessage(kind: PlaybackTransportKind): String =
+    if (kind == PlaybackTransportKind.DIRECT_DASH) {
+      "direct-dash 播放失败，服务器未启用 server-HLS，无法自动回退。"
+    } else {
+      "direct-http 播放失败，服务器未启用 server-HLS，无法自动回退。"
+    }
+
+  /**
+   * Stops the player and persists the final progress before tearing down the
+   * session. The write queue is drained asynchronously so a slow progress
+   * request cannot be cancelled by close().
+   */
   private fun failPlaybackMessage(code: String, message: String, retryable: Boolean) {
     _state.update {
       it.copy(
@@ -747,6 +855,7 @@ class PlayerViewModel(
         playing = false,
         errorCode = code,
         errorMessage = message,
+        subtitleNotice = null,
         canRetry = retryable,
       )
     }
@@ -878,4 +987,12 @@ class PlayerViewModel(
       handlePlaybackError(error)
     }
     }
+
+  private companion object {
+    val DIRECT_TRANSPORTS =
+      setOf(
+        PlaybackTransportKind.DIRECT_HTTP,
+        PlaybackTransportKind.DIRECT_DASH,
+      )
+  }
 }

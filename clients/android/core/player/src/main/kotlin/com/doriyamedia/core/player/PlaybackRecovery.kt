@@ -14,6 +14,9 @@ fun interface TicketRefresher {
  * Pure recovery policy:
  * - 403/410 asks for one fresh ticket and retries at the saved position.
  * - A different transport may be tried once after a failed direct stream.
+ * - Decode/format failures never refresh the same direct bytes. Both direct
+ *   transports may use server-HLS because server transcode can change the
+ *   codec; they skip server-proxy because it serves the same bytes.
  * - Repeating the same transport, or falling back in a loop, is suppressed.
  */
 class PlaybackRecovery(
@@ -50,6 +53,13 @@ class PlaybackRecovery(
     if (terminal) {
       return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
     }
+    if (statusCode == 416) {
+      terminal = true
+      return PlaybackRecoveryResult.Failed(
+        PlaybackFailureCode.SOURCE_SETUP_FAILED,
+        cause,
+      )
+    }
     return when {
       statusCode in RECOVERABLE_STATUSES ->
         recover(
@@ -74,9 +84,17 @@ class PlaybackRecovery(
     errorCode: Int,
     positionMs: Long,
     current: PlaybackTransportSpec,
+    remainingTransports: List<PlaybackTransportKind>? = null,
   ): PlaybackRecoveryResult {
     if (terminal) {
       return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
+    }
+    if (isDecodeError(errorCode)) {
+      return onDecodeFailure(
+        positionMs = positionMs,
+        current = current,
+        remainingTransports = remainingTransports,
+      )
     }
     // Media3's ERROR_CODE_IO_NO_PERMISSION is not guaranteed to be HTTP 403,
     // and FILE_NOT_FOUND is not guaranteed to be HTTP 410. Callers that have
@@ -110,6 +128,39 @@ class PlaybackRecovery(
       return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
     }
     return recover(positionMs = positionMs, current = current, allowSameTransport = false)
+  }
+
+  /**
+   * A decode/container failure proves that the bytes are unplayable by this
+   * device. Refreshing a direct transport only replaces the URL, not the
+   * codec, so it is skipped. Both direct transports keep only their
+   * server-HLS transcode path, and never use the same-byte-stream
+   * server-proxy.
+   */
+  suspend fun onDecodeFailure(
+    positionMs: Long,
+    current: PlaybackTransportSpec,
+    cause: Throwable? = null,
+    remainingTransports: List<PlaybackTransportKind>? = null,
+  ): PlaybackRecoveryResult {
+    if (terminal) {
+      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RETRY_SUPPRESSED)
+    }
+    return when (current.kind) {
+      PlaybackTransportKind.DIRECT_HTTP,
+      PlaybackTransportKind.DIRECT_DASH,
+      -> recoverForDecode(
+        positionMs = positionMs,
+        current = current,
+        cause = cause,
+        remainingTransports = remainingTransports,
+      )
+      else ->
+        PlaybackRecoveryResult.Failed(
+          PlaybackFailureCode.RECOVERY_EXHAUSTED,
+          cause,
+        )
+    }
   }
 
   fun reset() {
@@ -201,6 +252,65 @@ class PlaybackRecovery(
     )
   }
 
+  private suspend fun recoverForDecode(
+    positionMs: Long,
+    current: PlaybackTransportSpec,
+    cause: Throwable?,
+    remainingTransports: List<PlaybackTransportKind>?,
+  ): PlaybackRecoveryResult {
+    val expectedFallback =
+      decodeFallbackFor(
+        current = current,
+        serverHlsEnabled = serverHlsEnabled,
+        remainingTransports = remainingTransports,
+      )
+    if (expectedFallback == null) {
+      terminal = true
+      return PlaybackRecoveryResult.Failed(
+        PlaybackFailureCode.FALLBACK_UNAVAILABLE,
+        cause,
+      )
+    }
+    visitedTransports += current.kind
+    val refreshed =
+      try {
+        refresher.refresh()
+      } catch (failure: PlaybackException) {
+        terminal = true
+        return PlaybackRecoveryResult.Failed(
+          PlaybackFailureCode.TICKET_REFRESH_FAILED,
+          failure,
+          reauthRequired = failure.reauthRequired,
+          requestNewTicket = failure.requestNewTicket,
+        )
+      } catch (failure: Throwable) {
+        terminal = true
+        return PlaybackRecoveryResult.Failed(
+          PlaybackFailureCode.TICKET_REFRESH_FAILED,
+          failure,
+        )
+      }
+    if (
+      refreshed.kind != expectedFallback ||
+        refreshed.kind == PlaybackTransportKind.SERVER_PROXY ||
+        !PlaybackTransportPolicy.isAllowedFallback(current.kind, refreshed.kind)
+    ) {
+      terminal = true
+      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.RECOVERY_EXHAUSTED)
+    }
+    try {
+      refreshed.validatedForPlayer()
+    } catch (_: IllegalArgumentException) {
+      terminal = true
+      return PlaybackRecoveryResult.Failed(PlaybackFailureCode.INVALID_SOURCE)
+    }
+    return PlaybackRecoveryResult.Retrying(
+      transport = refreshed,
+      positionMs = positionMs.coerceAtLeast(0),
+      usedFallback = true,
+    )
+  }
+
   /**
    * PlaybackRecovery cannot see the AcquiredPlayback's advertised remaining
    * list, so it uses the full graph. The refreshed transport must still equal
@@ -216,6 +326,21 @@ class PlaybackRecovery(
       PlaybackTransportKind.SERVER_HLS -> emptyList()
     }
 
+  private fun decodeFallbackFor(
+    current: PlaybackTransportSpec,
+    serverHlsEnabled: Boolean,
+    remainingTransports: List<PlaybackTransportKind>?,
+  ): PlaybackTransportKind? =
+    PlaybackTransportPolicy.expectedFallback(
+      issued = current.kind,
+      remaining =
+        (remainingTransports ?: remainingFor(current)).filterNot {
+          it == PlaybackTransportKind.SERVER_PROXY
+        },
+      allowed = allowedTransports,
+      serverHlsEnabled = serverHlsEnabled,
+    )
+
   private companion object {
     val RECOVERABLE_STATUSES = setOf(403, 410)
 
@@ -225,6 +350,17 @@ class PlaybackRecovery(
         androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
         androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
         androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        -> true
+        else -> false
+      }
+
+    fun isDecodeError(errorCode: Int): Boolean =
+      when (errorCode) {
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
         androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
         androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
         -> true

@@ -150,7 +150,7 @@ offset 24          exponent (BE)
 ```
 schema_version, generated_at_unix, app_version, os, arch, os_version,
 webview2_version, integrity{rid,label},
-mpv{configured,version,sha256_prefix,signature_check},
+mpv{configured,version,sha256_prefix,signature_check,isolation,sandbox_rollback},
 recent_errors[{at_unix, code}]
 ```
 
@@ -159,6 +159,11 @@ recent_errors[{at_unix, code}]
 - `recent_errors` 是 16 条环形缓冲，只在 `ClientError::new()` 时记录**错误码**，
   只接受小写 ASCII 字母数字/`_`/`-`，最长 64 字节；带空格、引号、URL 标点、非 ASCII 的一律丢弃；
 - 连续相同的错误码会去重。
+- `mpv.isolation` 只允许 `appcontainer-internet-only`、`job-restricted`、
+  `disabled-by-env`（mpv 未配置时为 `not-configured`）。有成功启动记录时报告
+  最近一次实际生效的模式；否则报告当前配置策略；
+- `mpv.sandbox_rollback` 是布尔值，表示 `DORIYA_MPV_DISABLE_SANDBOX=1`
+  回滚是否生效；环境变量值本身不写入报告。
 
 **日志禁区**（与卡片一致）：不含令牌/Cookie/DPAPI blob/完整 URL/原始 Header/媒体绝对路径。
 报告结构里根本没有这些字段，写不进去；有测试断言任意输入字符串（含 URL、路径）都不会出现在导出内容里。
@@ -228,7 +233,7 @@ cargo test --workspace --locked -- --test-threads=1
 | `pnpm --dir webui test` | 133/133 |
 | `cargo fmt --all -- --check` | OK |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | OK |
-| `cargo test --workspace --locked -- --test-threads=1` | 247 passed / 2 ignored |
+| `cargo test --workspace --locked -- --test-threads=1` | 255 passed / 4 ignored（含 4 个真实 mpv opt-in，另 1 个 external manifest test） |
 | `scripts/test-update-signing.ps1` | PASS（签名清单接受 + 篡改字节被拒） |
 | `clients/windows/scripts/test-signing-flow.ps1` | PASS（签名有效 + 错误 pin 被拒） |
 | `pnpm tauri build` | 成功，产出 `DoriyaMedia_0.1.0_x64-setup.exe` |
@@ -270,6 +275,7 @@ SHA-256 `6D9E3C0CC2180A48CD0013E15D38A13DDBF283D958096F98D31F457D98514A80`）。
 | 已签名安装包的 SmartScreen 行为 | 未测 |
 | 更新检查的 UI 流程（提示、进度、重启） | 已接入本机「更新未配置」路径并做过 debug 冒烟；带真实签名清单的网络下载与安装未在本机验证 |
 | mpv sidecar 的运行时 Authenticode 校验 | 已接线并有单元测试；本机无签名 mpv，未做真实发布者 pin 的 3/3 启动验证 |
+| mpv 进程隔离 | 默认 `job-restricted`；AppContainer Internet-only 已用真实 mpv 验证 IPC、令牌与回环阻断，`--wid` 下无可用子窗口（未证实具体 UIPI/内核原因），故未作为生产默认 |
 | 断网/超时/磁盘满情况下的下载中断 | 部分覆盖（单元测试覆盖大小/哈希失败与 partial 清理），未做真实断网演练 |
 | ARM64 | 明确不支持 |
 
@@ -281,4 +287,8 @@ SHA-256 `6D9E3C0CC2180A48CD0013E15D38A13DDBF283D958096F98D31F457D98514A80`）。
 - 不设 `DORIYA_UPDATE_MANIFEST_URL` ⇒ UI 固定显示「更新未配置」；
 - 移除 `DORIYA_W0_MPV_SIGNER_SHA256` / `DORIYA_W0_INSTALLER_SIGNER_SHA256`
   ⇒ 回到内容哈希钉扎（诊断会标记 `sha256-content-only`），不会静默放行错误签名；
+- 设 `DORIYA_MPV_DISABLE_SANDBOX=1` ⇒ 回滚到 `disabled-by-env`，关闭
+  AppContainer 和 ActiveProcess 限制；受限句柄列表、身份校验和有界关闭清理仍保留；
+- 不设 `DORIYA_MPV_FORCE_APPCONTAINER` ⇒ 生产维持 `job-restricted`；
+  该变量只用于严格媒体的 AppContainer 兼容性验证，不是默认路径；
 - 运行时遥控开关沿用现有策略：`native_player_enabled`、`direct_http_enabled`、`direct_dash_enabled`。

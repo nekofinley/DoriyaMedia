@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ClientError, ClientResult};
 
-const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+const DIAGNOSTICS_SCHEMA_VERSION: u32 = 2;
 const MAX_RECENT_ERRORS: usize = 16;
 const MAX_ERROR_CODE_BYTES: usize = 64;
 const MAX_EXPORT_BYTES: u64 = 256 * 1024;
@@ -33,6 +33,8 @@ pub struct MpvDiagnostics {
     pub version: Option<String>,
     pub sha256_prefix: Option<String>,
     pub signature_check: &'static str,
+    pub isolation: &'static str,
+    pub sandbox_rollback: bool,
 }
 
 impl Default for MpvDiagnostics {
@@ -42,6 +44,8 @@ impl Default for MpvDiagnostics {
             version: None,
             sha256_prefix: None,
             signature_check: "not-configured",
+            isolation: "not-configured",
+            sandbox_rollback: false,
         }
     }
 }
@@ -236,6 +240,31 @@ fn mpv_diagnostics() -> MpvDiagnostics {
         version: mpv_version(&path),
         sha256_prefix,
         signature_check,
+        isolation: crate::mpv::runtime::effective_isolation_mode(),
+        sandbox_rollback: crate::mpv::runtime::sandbox_rollback_requested(),
+    }
+}
+
+#[cfg(test)]
+fn project_isolation_diagnostics(
+    configured: &'static str,
+    actual: Option<&'static str>,
+    rollback: bool,
+) -> MpvDiagnostics {
+    let label = actual.unwrap_or(configured);
+    assert!([
+        "appcontainer-internet-only",
+        "job-restricted",
+        "disabled-by-env"
+    ]
+    .contains(&label));
+    MpvDiagnostics {
+        configured: true,
+        version: None,
+        sha256_prefix: None,
+        signature_check: "sha256-content-only",
+        isolation: label,
+        sandbox_rollback: rollback,
     }
 }
 
@@ -450,7 +479,10 @@ fn webview2_version() -> Option<String> {
 mod tests {
     use sha2::Digest;
 
-    use super::{build_report, clear_recent_errors, export_to, record_error_code, sanitize_code};
+    use super::{
+        build_report, clear_recent_errors, export_to, project_isolation_diagnostics,
+        record_error_code, sanitize_code,
+    };
 
     #[test]
     fn error_codes_are_allowlisted() {
@@ -504,6 +536,47 @@ mod tests {
                 "webview2_version"
             ]
         );
+    }
+
+    #[test]
+    fn mpv_report_includes_only_allowlisted_isolation_labels() {
+        let values = [
+            "appcontainer-internet-only",
+            "job-restricted",
+            "disabled-by-env",
+        ];
+        let report = build_report();
+        if report.mpv.configured {
+            let isolation = crate::mpv::runtime::effective_isolation_mode();
+            assert!(values.contains(&isolation));
+            assert_eq!(report.mpv.isolation, isolation);
+        } else {
+            assert_eq!(report.mpv.isolation, "not-configured");
+        }
+        assert_eq!(
+            report.mpv.sandbox_rollback,
+            crate::mpv::runtime::sandbox_rollback_requested()
+        );
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(json.contains("\"isolation\":"));
+    }
+
+    #[test]
+    fn isolation_diagnostics_project_actual_over_configured() {
+        let actual = project_isolation_diagnostics(
+            "job-restricted",
+            Some("appcontainer-internet-only"),
+            false,
+        );
+        assert_eq!(actual.isolation, "appcontainer-internet-only");
+        assert!(!actual.sandbox_rollback);
+
+        let rollback = project_isolation_diagnostics("disabled-by-env", None, true);
+        assert_eq!(rollback.isolation, "disabled-by-env");
+        assert!(rollback.sandbox_rollback);
+        let json = serde_json::to_string(&rollback).expect("serialize");
+        assert!(!json.contains("DORIYA"));
+        assert!(!json.contains(r"C:\\"));
     }
 
     #[test]

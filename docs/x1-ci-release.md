@@ -65,7 +65,7 @@
 
 - 服务端：`doriyamedia_<tag>_<platform>.tar.gz|zip` + `sbom-<platform>.cdx.json`
 - Windows：`DoriyaMedia_<version>_x64-setup.exe`、`doriyamedia-windows.exe` + `sbom-windows.cdx.json`
-- Android：`app-release.apk`、`app-release.aab`、混淆映射 `mapping.txt` + `sbom-android.cdx.json`
+- Android：`app-release.apk`、`app-release.aab` + `sbom-android.cdx.json`（R8 混淆映射 `mapping.txt` 单独上传为 `android-mapping-private` workflow artifact，不进入公开 GitHub Release）
 - 公共：`SHA256SUMS`
 
 ## 4. SBOM 选型

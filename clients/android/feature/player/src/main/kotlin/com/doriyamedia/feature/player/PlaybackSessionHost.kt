@@ -11,3 +11,9 @@ interface PlaybackSessionHost {
   fun attach(session: MediaSession)
   fun detach(session: MediaSession)
 }
+
+/** Stable identity of the currently attached player for the playback service. */
+interface PlaybackSessionOwner {
+  fun currentPlayerIdentity(): Any?
+  fun releaseCurrentPlayback(): Boolean
+}

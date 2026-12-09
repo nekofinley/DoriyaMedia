@@ -7,13 +7,14 @@
 //! creation.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,8 @@ use crate::player::media::{MediaPolicy, ValidatedMedia};
 use crate::player::media_commands_allowed;
 
 use super::windows_security::{
-    current_user_session_id, current_user_sid, verify_process_identity, JobObject, NamedPipeServer,
-    PipeError, SidecarChild,
+    current_user_session_id, current_user_sid, verify_process_identity, verify_process_sandbox,
+    AppContainerProfile, JobObject, NamedPipeServer, PipeError, ProcessSandbox, SidecarChild,
 };
 
 pub const MPV_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -150,6 +151,7 @@ pub struct MpvLaunchConfig {
     expected_sha256: [u8; 32],
     signer_sha256: Option<[u8; 32]>,
     video_target: isize,
+    sandbox: Option<SandboxPolicy>,
 }
 
 impl MpvLaunchConfig {
@@ -184,8 +186,117 @@ impl MpvLaunchConfig {
             expected_sha256,
             signer_sha256,
             video_target,
+            sandbox: None,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn isolation_mode(&self) -> &'static str {
+        self.sandbox_for(MediaPolicy::strict()).diagnostics_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    fn sandbox_for(&self, media_policy: MediaPolicy) -> SandboxPolicy {
+        self.sandbox
+            .unwrap_or_else(|| SandboxPolicy::from_media_policy(media_policy))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SandboxPolicy {
+    #[cfg_attr(not(test), allow(dead_code))]
+    AppContainerInternetOnly,
+    JobRestricted,
+    DisabledByEnvironment,
+}
+
+impl SandboxPolicy {
+    pub fn from_values(
+        disabled: Option<&OsStr>,
+        loopback_media: bool,
+        appcontainer_opt_in: bool,
+    ) -> Self {
+        if disabled.is_some_and(env_flag_enabled) {
+            Self::DisabledByEnvironment
+        } else if appcontainer_opt_in && !loopback_media {
+            Self::AppContainerInternetOnly
+        } else {
+            // The embedded --wid video path did not produce a usable child
+            // window under an AppContainer on the measured Windows build. The
+            // exact UIPI/kernel cause is not proven, so keep the production
+            // default on the verifiable Job/identity boundary and expose
+            // AppContainer only for explicit compatibility evaluation.
+            Self::JobRestricted
+        }
+    }
+
+    pub fn from_media_policy(media_policy: MediaPolicy) -> Self {
+        let rollback = env::var_os("DORIYA_MPV_DISABLE_SANDBOX");
+        let appcontainer = env::var_os("DORIYA_MPV_FORCE_APPCONTAINER");
+        Self::from_values(
+            rollback.as_deref(),
+            media_policy.allows_loopback_http(),
+            appcontainer.is_some_and(|value| env_flag_enabled(&value)),
+        )
+    }
+
+    pub fn diagnostics_label(self) -> &'static str {
+        match self {
+            Self::AppContainerInternetOnly => "appcontainer-internet-only",
+            Self::JobRestricted => "job-restricted",
+            Self::DisabledByEnvironment => "disabled-by-env",
+        }
+    }
+
+    pub(crate) fn process_sandbox(self) -> ProcessSandbox {
+        match self {
+            Self::AppContainerInternetOnly => ProcessSandbox::AppContainerInternetOnly,
+            Self::JobRestricted => ProcessSandbox::JobRestricted,
+            Self::DisabledByEnvironment => ProcessSandbox::Unrestricted,
+        }
+    }
+}
+
+fn env_flag_enabled(value: &OsStr) -> bool {
+    matches!(value.to_str().map(str::trim), Some("1" | "true" | "yes"))
+}
+
+pub fn configured_isolation_mode() -> &'static str {
+    if sandbox_rollback_requested() {
+        SandboxPolicy::DisabledByEnvironment.diagnostics_label()
+    } else {
+        SandboxPolicy::from_media_policy(MediaPolicy::strict()).diagnostics_label()
+    }
+}
+
+pub fn sandbox_rollback_requested() -> bool {
+    env::var_os("DORIYA_MPV_DISABLE_SANDBOX").is_some_and(|value| env_flag_enabled(&value))
+}
+
+fn actual_isolation() -> &'static Mutex<Option<&'static str>> {
+    static ACTUAL: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+    ACTUAL.get_or_init(|| Mutex::new(None))
+}
+
+fn record_actual_isolation(isolation: &'static str) {
+    if let Ok(mut actual) = actual_isolation().lock() {
+        *actual = Some(isolation);
+    }
+}
+
+/// Returns the mode used by the most recently spawned sidecar, or the
+/// configured policy when no sidecar has started in this process yet.
+pub fn effective_isolation_mode() -> &'static str {
+    actual_isolation()
+        .lock()
+        .ok()
+        .and_then(|actual| *actual)
+        .unwrap_or_else(configured_isolation_mode)
 }
 
 pub struct RuntimeReply {
@@ -276,6 +387,9 @@ pub struct CleanupReport {
 pub(super) trait SupervisedChild: Send {
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
     fn kill(&mut self) -> std::io::Result<()>;
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub struct MpvRuntime {
@@ -284,6 +398,8 @@ pub struct MpvRuntime {
     job: Option<JobObject>,
     next_request_id: u64,
     timeouts: RuntimeTimeouts,
+    #[cfg_attr(not(test), allow(dead_code))]
+    isolation: &'static str,
     failed: bool,
     pending_events: Vec<MpvEvent>,
 }
@@ -344,19 +460,37 @@ impl MpvRuntime {
         let pipe_path = next_pipe_path()?;
         let user_sid = current_user_sid().map_err(MpvError::from)?;
         let user_session_id = current_user_session_id().map_err(MpvError::from)?;
-        let pipe_server = NamedPipeServer::create(&pipe_path, &user_sid).map_err(MpvError::from)?;
+        let requested_sandbox = config.sandbox_for(media_policy);
+        let (effective_sandbox, app_container) = match requested_sandbox {
+            SandboxPolicy::AppContainerInternetOnly => {
+                let profile = AppContainerProfile::create_or_derive().map_err(MpvError::from)?;
+                (SandboxPolicy::AppContainerInternetOnly, Some(profile))
+            }
+            SandboxPolicy::JobRestricted | SandboxPolicy::DisabledByEnvironment => {
+                (requested_sandbox, None)
+            }
+        };
+        let pipe_server = NamedPipeServer::create(
+            &pipe_path,
+            &user_sid,
+            app_container.as_ref().map(|profile| profile.sid()),
+        )
+        .map_err(MpvError::from)?;
         let client = pipe_server
             .connect_client_until(startup_deadline)
             .map_err(MpvError::from)?;
         let arguments = fixed_mpv_arguments(config.video_target, media_policy);
         let environment = sidecar_environment();
-        let job = JobObject::new_kill_on_close().map_err(MpvError::from)?;
+        let job = JobObject::new_for_policy(effective_sandbox.process_sandbox())
+            .map_err(MpvError::from)?;
         let mut child = SidecarChild::spawn_restricted(
             executable.path.as_os_str(),
             &arguments,
             &environment,
             client,
             &job,
+            effective_sandbox.process_sandbox(),
+            app_container.as_ref(),
         )
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -369,10 +503,15 @@ impl MpvRuntime {
         // so the hashed image cannot be replaced before the child starts.
         drop(executable);
 
-        if job.ensure_assigned(&child).is_err()
-            || verify_process_identity(&child, &user_sid, user_session_id).is_err()
-            || matches!(child.try_wait(), Ok(Some(_)))
-        {
+        let job_check = if effective_sandbox == SandboxPolicy::DisabledByEnvironment {
+            Ok(())
+        } else {
+            job.ensure_assigned(&child)
+        };
+        let sandbox_check = verify_process_sandbox(&child, effective_sandbox.process_sandbox());
+        let identity_check = verify_process_identity(&child, &user_sid, user_session_id);
+        let exited = matches!(child.try_wait(), Ok(Some(_)));
+        if job_check.is_err() || sandbox_check.is_err() || identity_check.is_err() || exited {
             terminate_child(&mut child, timeouts.forced_exit);
             return Err(MpvError::StartFailed);
         }
@@ -391,6 +530,7 @@ impl MpvRuntime {
             job: Some(job),
             next_request_id: 1,
             timeouts,
+            isolation: effective_sandbox.diagnostics_label(),
             failed: false,
             pending_events: Vec::new(),
         };
@@ -408,6 +548,7 @@ impl MpvRuntime {
             });
         }
 
+        record_actual_isolation(effective_sandbox.diagnostics_label());
         Ok(runtime)
     }
 
@@ -476,6 +617,16 @@ impl MpvRuntime {
 
     pub fn stop(&mut self) -> CleanupReport {
         self.shutdown()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn isolation_mode(&self) -> &'static str {
+        self.isolation
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_deref().and_then(SupervisedChild::pid)
     }
 
     pub fn seek_to(&mut self, position_seconds: f64) -> Result<(), MpvError> {
@@ -700,6 +851,7 @@ impl MpvRuntime {
             job: None,
             next_request_id: 1,
             timeouts,
+            isolation: "job-restricted",
             failed: false,
             pending_events: Vec::new(),
         }
@@ -1310,6 +1462,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sandbox_policy_matrix_and_rollback_are_explicit() {
+        let disabled = OsString::from("1");
+        assert_eq!(
+            SandboxPolicy::from_values(Some(&disabled), false, true),
+            SandboxPolicy::DisabledByEnvironment
+        );
+        assert_eq!(
+            SandboxPolicy::from_values(None, true, true),
+            SandboxPolicy::JobRestricted
+        );
+        assert_eq!(
+            SandboxPolicy::from_values(None, false, false),
+            SandboxPolicy::JobRestricted
+        );
+        assert_eq!(
+            SandboxPolicy::from_values(None, false, true),
+            SandboxPolicy::AppContainerInternetOnly
+        );
+        assert_eq!(
+            SandboxPolicy::DisabledByEnvironment.diagnostics_label(),
+            "disabled-by-env"
+        );
+        assert_eq!(
+            SandboxPolicy::JobRestricted.diagnostics_label(),
+            "job-restricted"
+        );
+        assert_eq!(
+            SandboxPolicy::AppContainerInternetOnly.diagnostics_label(),
+            "appcontainer-internet-only"
+        );
+        assert_eq!(
+            SandboxPolicy::JobRestricted.process_sandbox(),
+            ProcessSandbox::JobRestricted
+        );
+        assert_eq!(
+            SandboxPolicy::AppContainerInternetOnly.process_sandbox(),
+            ProcessSandbox::AppContainerInternetOnly
+        );
+        assert_eq!(
+            SandboxPolicy::DisabledByEnvironment.process_sandbox(),
+            ProcessSandbox::Unrestricted
+        );
+    }
+
+    #[test]
+    fn rollback_environment_flag_uses_the_public_projection() {
+        let disabled = OsString::from(" yes ");
+        assert_eq!(
+            SandboxPolicy::from_values(Some(&disabled), false, true),
+            SandboxPolicy::DisabledByEnvironment
+        );
+        let disabled = OsString::from("0");
+        assert_eq!(
+            SandboxPolicy::from_values(Some(&disabled), false, true),
+            SandboxPolicy::AppContainerInternetOnly
+        );
+    }
+
+    #[test]
+    fn launch_config_projects_the_effective_isolation_mode() {
+        let launch = MpvLaunchConfig::new(PathBuf::from(r"C:\mpv.exe"), &"ab".repeat(32), 1)
+            .expect("launch config");
+        assert_eq!(
+            launch
+                .clone()
+                .with_sandbox(SandboxPolicy::AppContainerInternetOnly)
+                .isolation_mode(),
+            "appcontainer-internet-only"
+        );
+        assert_eq!(
+            launch
+                .clone()
+                .with_sandbox(SandboxPolicy::JobRestricted)
+                .isolation_mode(),
+            "job-restricted"
+        );
+        assert_eq!(
+            launch
+                .clone()
+                .with_sandbox(SandboxPolicy::DisabledByEnvironment)
+                .isolation_mode(),
+            "disabled-by-env"
+        );
+    }
+
+    #[test]
     fn launch_config_requires_absolute_path_hash_and_nonzero_wid() {
         assert_eq!(
             MpvLaunchConfig::new(PathBuf::from("mpv.exe"), ZERO_HASH, 1).unwrap_err(),
@@ -1907,6 +2145,596 @@ pub(crate) mod tests {
             eprintln!("dual-stream smoke run {run}/3");
             run_real_mpv_smoke(true);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an installed mpv and a desktop session for --wid"]
+    fn real_mpv_appcontainer_ipc_wid_and_loopback_denial() {
+        run_real_mpv_isolation_smoke();
+    }
+
+    #[test]
+    #[ignore = "requires an installed mpv and a desktop session for --wid"]
+    fn real_mpv_job_restricted_wid_window() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let fixture = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../spikes/windows-player/fixtures/synthetic/s1-h264-aac.mp4"),
+        )
+        .expect("read synthetic video fixture");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture");
+        let port = listener.local_addr().expect("fixture addr").port();
+        let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let accepted_clone = accepted.clone();
+        listener.set_nonblocking(true).expect("nonblocking fixture");
+        let stop_fixture = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_fixture_thread = stop_fixture.clone();
+        let fixture_thread = std::thread::spawn(move || {
+            while !stop_fixture_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().expect("clone fixture"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                accepted_clone.lock().expect("fixture requests").push(line);
+                let mut range = None;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if header.to_ascii_lowercase().starts_with("range:") {
+                        range = header
+                            .split_once(':')
+                            .map(|(_, value)| value.trim().to_owned());
+                    }
+                }
+                let (start, end, partial) = match range.as_deref() {
+                    Some(value) => {
+                        let (start, end) =
+                            value.trim_start_matches("bytes=").split_once('-').unwrap();
+                        let start = start.parse::<usize>().unwrap_or(0);
+                        let end = end.parse::<usize>().unwrap_or(fixture.len() - 1);
+                        (start, end.min(fixture.len() - 1), true)
+                    }
+                    None => (0, fixture.len() - 1, false),
+                };
+                let body = &fixture[start..=end];
+                let mut response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n\
+                     Content-Length: {}\r\n",
+                    if partial {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    },
+                    body.len(),
+                );
+                if partial {
+                    response.push_str(&format!(
+                        "Content-Range: bytes {start}-{end}/{}\r\n",
+                        fixture.len()
+                    ));
+                }
+                response.push_str("Connection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let application = hidden_test_window("DoriyaJobSandbox");
+        let executable = env::var_os("DORIYA_MPV_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MPV Player\mpv.exe"));
+        let digest = sha256_file(&executable);
+        let launch = MpvLaunchConfig::new(executable, &digest, application.0)
+            .expect("launch config")
+            .with_sandbox(SandboxPolicy::JobRestricted);
+        let policy = MediaPolicy::allow_loopback_http();
+        let mut runtime =
+            MpvRuntime::spawn_with_policy(launch, policy).expect("Job-restricted mpv must start");
+        assert_eq!(runtime.isolation_mode(), "job-restricted");
+        assert_job_restricted(&runtime);
+        let media = crate::player::media::validate_media(
+            crate::player::media::MediaLoadRequest {
+                url: format!("http://127.0.0.1:{port}/video.mp4"),
+                headers: Default::default(),
+                audio: None,
+            },
+            policy,
+        )
+        .expect("valid fixture");
+        runtime.open_media(&media, policy).expect("load video");
+        thread::sleep(Duration::from_millis(150));
+        let mpv_pid = runtime.child_pid().expect("mpv pid");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (window, style, ex_style, visible, rect) = loop {
+            let (window, style, ex_style, visible, rect) = mpv_child_window(application.0, mpv_pid);
+            if window.is_some() && visible != 0 || Instant::now() >= deadline {
+                break (window, style, ex_style, visible, rect);
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let window = window.expect("job-restricted mpv must attach a --wid child");
+        assert_ne!(
+            visible, 0,
+            "job-restricted --wid child did not become visible"
+        );
+        assert_ne!(
+            style & windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE as isize,
+            0
+        );
+        assert!(rect.right > rect.left && rect.bottom > rect.top);
+        assert!(!accepted.lock().expect("fixture requests").is_empty());
+        eprintln!(
+            "job-restricted --wid: pid={mpv_pid} hwnd={window:#x} style=0x{style:x} \
+             exstyle=0x{ex_style:x} visible={visible}"
+        );
+        let report = runtime.stop();
+        assert!(report.exit_confirmed, "{report:?}");
+        assert!(!process_alive(mpv_pid), "mpv survived Job cleanup");
+        stop_fixture.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = fixture_thread.join();
+    }
+
+    struct TestWindow(isize);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(
+                        self.0 as *mut std::ffi::c_void,
+                    );
+                }
+            }
+        }
+    }
+
+    fn hidden_test_window(class_suffix: &str) -> TestWindow {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassW, ShowWindow, SW_SHOWNOACTIVATE, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+
+        unsafe extern "system" fn window_proc(
+            window: *mut std::ffi::c_void,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                    window, message, wparam, lparam,
+                )
+            }
+        }
+
+        let class_name = std::ffi::OsStr::new(class_suffix)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let atom = unsafe { RegisterClassW(&class) };
+        if atom == 0 {
+            assert_eq!(
+                unsafe { windows_sys::Win32::Foundation::GetLastError() },
+                windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+            );
+        }
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                180,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        unsafe {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+        TestWindow(window as isize)
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let mut file = File::open(path).expect("open hashed executable");
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).expect("hash executable");
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+        }
+        digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let queried = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+        unsafe {
+            CloseHandle(process);
+        }
+        queried && code == STILL_ACTIVE as u32
+    }
+
+    fn assert_job_restricted(runtime: &MpvRuntime) {
+        let pid = runtime.child_pid().expect("child pid");
+        let process = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        assert!(!process.is_null(), "open mpv for Job verification");
+        let mut in_job = 0i32;
+        let result = unsafe {
+            windows_sys::Win32::System::JobObjects::IsProcessInJob(
+                process,
+                std::ptr::null_mut(),
+                &mut in_job,
+            )
+        };
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(process);
+        }
+        assert_ne!(result, 0);
+        assert_ne!(in_job, 0, "mpv is not in a Job Object");
+    }
+
+    fn assert_appcontainer_token(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, IsValidSid, TokenAppContainerSid, TokenIsAppContainer,
+            TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!process.is_null(), "open mpv for token verification");
+        let mut token = std::ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } != 0;
+        unsafe {
+            CloseHandle(process);
+        }
+        assert!(opened, "open mpv token");
+        let mut is_app_container = 0u32;
+        let mut returned = 0u32;
+        let queried = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                (&mut is_app_container as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        } != 0;
+        assert!(
+            queried && is_app_container != 0,
+            "mpv token is not an AppContainer"
+        );
+        let mut required = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenAppContainerSid,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+            );
+        }
+        assert_ne!(required, 0, "query AppContainer SID size");
+        let mut storage = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+        let queried = unsafe {
+            GetTokenInformation(
+                token,
+                TokenAppContainerSid,
+                storage.as_mut_ptr().cast(),
+                required,
+                &mut returned,
+            )
+        } != 0;
+        assert!(queried, "query AppContainer SID");
+        let info = unsafe { &*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>() };
+        assert!(!info.TokenAppContainer.is_null());
+        assert_ne!(unsafe { IsValidSid(info.TokenAppContainer) }, 0);
+        unsafe {
+            CloseHandle(token);
+        }
+    }
+
+    fn mpv_child_window(
+        parent: isize,
+        mpv_pid: u32,
+    ) -> (
+        Option<isize>,
+        isize,
+        isize,
+        i32,
+        windows_sys::Win32::Foundation::RECT,
+    ) {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumChildWindows, GetClassNameW, GetParent, GetWindowLongPtrW, GetWindowRect,
+            GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CHILD,
+        };
+
+        struct Context {
+            parent: isize,
+            mpv_pid: u32,
+            window: Option<isize>,
+            style: isize,
+            ex_style: isize,
+            visible: i32,
+            rect: RECT,
+        }
+
+        unsafe extern "system" fn enum_child(window: HWND, lparam: isize) -> i32 {
+            let context = unsafe { &mut *(lparam as *mut Context) };
+            let mut owner = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(window, &mut owner);
+            }
+            if owner != context.mpv_pid {
+                return 1;
+            }
+            if unsafe { GetParent(window) } != context.parent as HWND {
+                return 1;
+            }
+            let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
+            if style & WS_CHILD as isize == 0 {
+                return 1;
+            }
+            let mut class_name = [0u16; 128];
+            let class_length =
+                unsafe { GetClassNameW(window, class_name.as_mut_ptr(), class_name.len() as i32) };
+            let class_name =
+                String::from_utf16_lossy(&class_name[..usize::try_from(class_length).unwrap_or(0)]);
+            let mut rect = RECT::default();
+            unsafe {
+                GetWindowRect(window, &mut rect);
+            }
+            eprintln!(
+                "mpv --wid child: hwnd={window:?} class={class_name:?} pid={owner} \
+                 style=0x{style:x} exstyle=0x{:x} visible={} rect={}x{}",
+                unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) },
+                unsafe { IsWindowVisible(window) },
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            context.window = Some(window as isize);
+            context.style = style;
+            context.ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+            context.visible = unsafe { IsWindowVisible(window) };
+            context.rect = rect;
+            0
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut context = Context {
+                parent,
+                mpv_pid,
+                window: None,
+                style: 0,
+                ex_style: 0,
+                visible: 0,
+                rect: RECT::default(),
+            };
+            unsafe {
+                EnumChildWindows(
+                    parent as HWND,
+                    Some(enum_child),
+                    (&mut context as *mut Context) as isize,
+                );
+            }
+            if context.window.is_some() || Instant::now() >= deadline {
+                return (
+                    context.window,
+                    context.style,
+                    context.ex_style,
+                    context.visible,
+                    context.rect,
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn run_real_mpv_isolation_smoke() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let application = hidden_test_window("DoriyaAppContainerSandbox");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback probe");
+        let port = listener.local_addr().expect("loopback port").port();
+        let accepted = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server = {
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                listener
+                    .set_nonblocking(true)
+                    .expect("nonblocking listener");
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            use std::io::{BufRead, BufReader, Write};
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut reader =
+                                BufReader::new(stream.try_clone().expect("clone probe stream"));
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let mut header = String::new();
+                            while reader.read_line(&mut header).unwrap_or(0) > 0
+                                && header != "\r\n"
+                                && header != "\n"
+                            {
+                                header.clear();
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                || error.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let executable = env::var_os("DORIYA_MPV_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MPV Player\mpv.exe"));
+        let digest = sha256_file(&executable);
+        let profile = AppContainerProfile::create_or_derive()
+            .expect("AppContainer profile creation requires a Medium-integrity test process");
+        assert!(!profile.sid().is_empty());
+        let launch = MpvLaunchConfig::new(executable, &digest, application.0)
+            .expect("launch config")
+            .with_sandbox(SandboxPolicy::AppContainerInternetOnly);
+        let loopback_policy = MediaPolicy::allow_loopback_http();
+        let mut runtime = MpvRuntime::spawn_with_policy(launch.clone(), loopback_policy)
+            .expect("AppContainer mpv must start with fd://0 IPC");
+        assert_eq!(runtime.isolation_mode(), "appcontainer-internet-only");
+        assert_appcontainer_token(runtime.child_pid().expect("mpv pid"));
+        let version = runtime
+            .request_property("mpv-version")
+            .expect("fd://0 IPC under AppContainer");
+        assert!(version
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.starts_with("mpv")));
+        let mpv_pid = runtime.child_pid().expect("mpv process handle");
+        let (mpv_window, style, ex_style, visible, rect) = mpv_child_window(application.0, mpv_pid);
+        assert!(
+            mpv_window.is_none(),
+            "measured appcontainer --wid compatibility changed; update the policy before enabling it in production"
+        );
+        eprintln!(
+            "AppContainer --wid limitation: pid={mpv_pid} child={mpv_window:?} style=0x{style:x} \
+             exstyle=0x{ex_style:x} visible={visible} rect={}x{}",
+            rect.right - rect.left,
+            rect.bottom - rect.top
+        );
+        let exit_report = runtime.stop();
+        assert!(exit_report.exit_confirmed, "{exit_report:?}");
+        assert!(!process_alive(mpv_pid), "mpv survived AppContainer exit");
+        let second_launch = MpvLaunchConfig::new(
+            env::var_os("DORIYA_MPV_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MPV Player\mpv.exe")),
+            &digest,
+            application.0,
+        )
+        .expect("second launch config")
+        .with_sandbox(SandboxPolicy::AppContainerInternetOnly);
+        let mut runtime = MpvRuntime::spawn_with_policy(second_launch, loopback_policy)
+            .expect("AppContainer mpv must restart with fd://0 IPC");
+        let second_pid = runtime.child_pid().expect("second mpv process handle");
+        let loopback_url = format!("http://127.0.0.1:{port}/denied.mp4");
+        let load = runtime.command(&[json!("loadfile"), json!(loopback_url)]);
+        assert!(load.is_ok(), "mpv accepted the loopback URL into its queue");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !accepted.load(Ordering::SeqCst) {
+            let _ = runtime.request_property("time-pos");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "AppContainer without privateNetworkClientServer must not connect to 127.0.0.1"
+        );
+        let plain_executable = env::var_os("DORIYA_MPV_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MPV Player\mpv.exe"));
+        let plain_launch =
+            MpvLaunchConfig::new(plain_executable, &digest, application.0).expect("plain config");
+        let mut plain = MpvRuntime::spawn_with_policy(plain_launch, loopback_policy)
+            .expect("uncontained mpv must start");
+        plain
+            .command(&[
+                json!("loadfile"),
+                json!(format!("http://127.0.0.1:{port}/control.mp4")),
+            ])
+            .expect("plain loadfile");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !accepted.load(Ordering::SeqCst) {
+            let _ = plain.request_property("time-pos");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "the control run must reach the loopback listener"
+        );
+        let report = plain.stop();
+        assert!(report.exit_confirmed, "{report:?}");
+        let report = runtime.stop();
+        assert!(report.exit_confirmed, "{report:?}");
+        assert!(
+            !process_alive(second_pid),
+            "mpv survived AppContainer cleanup"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
     }
 
     fn run_real_mpv_smoke(dual_stream: bool) {

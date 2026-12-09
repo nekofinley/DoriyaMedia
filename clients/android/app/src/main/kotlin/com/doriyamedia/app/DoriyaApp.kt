@@ -6,6 +6,8 @@ import com.doriyamedia.core.network.ServerEndpoint
 import com.doriyamedia.core.security.FileSessionStorage
 import com.doriyamedia.core.security.SessionManager
 import com.doriyamedia.feature.player.PlaybackSessionHost
+import com.doriyamedia.feature.player.PlaybackOwner
+import com.doriyamedia.feature.player.SinglePlaybackOwner
 
 /**
  * Process-wide wiring. The session manager is created once so a configuration
@@ -18,6 +20,8 @@ class DoriyaApp : Application() {
     private set
   lateinit var playbackSessionHost: PlaybackSessionHost
     private set
+  lateinit var playbackOwner: PlaybackOwner
+    private set
 
   private var currentEndpoint: ServerEndpoint? = null
   private var currentClient: ApiClient? = null
@@ -26,7 +30,14 @@ class DoriyaApp : Application() {
   override fun onCreate() {
     super.onCreate()
     LocalCrashReporter(this, BuildConfig.CLIENT_VERSION).install()
-    playbackSessionHost = AndroidPlaybackSessionHost(this)
+    playbackOwner = SinglePlaybackOwner()
+    playbackSessionHost =
+      AndroidPlaybackSessionHost(
+        context = this,
+        owner = {
+          playbackOwner as? com.doriyamedia.feature.player.PlaybackSessionOwner
+        },
+      )
     settings = AppSettings(this)
     session = SessionManager(
       storage = FileSessionStorage(this),
@@ -64,6 +75,7 @@ class DoriyaApp : Application() {
   fun endpoint(): ServerEndpoint? = currentEndpoint
 
   suspend fun changeServer() {
+    playbackOwner.closeAll()
     session.logout()
     currentEndpoint = null
     currentClient = null

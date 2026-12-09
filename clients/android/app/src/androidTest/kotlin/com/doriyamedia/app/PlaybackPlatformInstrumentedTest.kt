@@ -17,10 +17,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
+import com.doriyamedia.feature.player.PlaybackSessionCallback
+import com.doriyamedia.feature.player.PlaybackSessionOwner
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.DataOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -100,6 +103,45 @@ class PlaybackPlatformInstrumentedTest {
   }
 
   @Test
+  fun stoppingTheServiceDoesNotReleaseTheActivityOwnedPlayback() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val context = instrumentation.targetContext
+    val playerRef = AtomicReference<ExoPlayer>()
+    var released = false
+    val owner =
+      object : PlaybackSessionOwner {
+        override fun currentPlayerIdentity(): Any? = playerRef.get()
+
+        override fun releaseCurrentPlayback(): Boolean {
+          released = true
+          return true
+        }
+      }
+    val host = AndroidPlaybackSessionHost(context, owner = { owner })
+    instrumentation.runOnMainSync {
+      val player = ExoPlayer.Builder(context).build()
+      val session = MediaSession.Builder(context, player).build()
+      playerRef.set(player)
+      host.attach(session)
+    }
+
+    val session = checkNotNull(PlaybackSessionRegistry.current())
+    try {
+      assertSame(session, PlaybackSessionRegistry.current())
+      context.stopService(android.content.Intent(context, PlaybackService::class.java))
+      instrumentation.waitForIdleSync()
+      assertEquals(false, released)
+      assertSame(session, PlaybackSessionRegistry.current())
+    } finally {
+      instrumentation.runOnMainSync {
+        host.detach(session)
+        session.release()
+        playerRef.get().release()
+      }
+    }
+  }
+
+  @Test
   fun activeSessionPostsAForegroundMediaNotification() {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val context = instrumentation.targetContext
@@ -149,6 +191,65 @@ class PlaybackPlatformInstrumentedTest {
     }
   }
 
+  @Test
+  fun trustedControllerStopCommandRequestsAnOwnerRelease() {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val context = instrumentation.targetContext
+    val playerRef = AtomicReference<ExoPlayer>()
+    val sessionRef = AtomicReference<MediaSession>()
+    val released = CountDownLatch(1)
+    val owner =
+      object : PlaybackSessionOwner {
+        override fun currentPlayerIdentity(): Any? = playerRef.get()
+
+        override fun releaseCurrentPlayback(): Boolean {
+          released.countDown()
+          return true
+        }
+      }
+    val host = AndroidPlaybackSessionHost(context, owner = { owner })
+    instrumentation.runOnMainSync {
+      val player = ExoPlayer.Builder(context).build()
+      val session =
+        MediaSession.Builder(context, player)
+          .setCallback(
+            PlaybackSessionCallback(
+              ownPackageName = context.packageName,
+              onStop = owner::releaseCurrentPlayback,
+            ),
+          )
+          .build()
+      playerRef.set(player)
+      sessionRef.set(session)
+      host.attach(session)
+    }
+
+    val session = checkNotNull(sessionRef.get())
+    val controllerFuture = MediaController.Builder(context, session.token).buildAsync()
+    try {
+      val controller = controllerFuture.get(5, TimeUnit.SECONDS)
+      val commands =
+        instrumentation.runOnMainSyncWithResult {
+          controller.availableCommands
+        }
+      assertTrue(commands.contains(Player.COMMAND_STOP))
+      instrumentation.runOnMainSync {
+        controller.stop()
+      }
+      assertTrue(
+        "Stop command did not reach the playback owner",
+        released.await(5, TimeUnit.SECONDS),
+      )
+    } finally {
+      instrumentation.runOnMainSync {
+        MediaController.releaseFuture(controllerFuture)
+        host.detach(session)
+        session.release()
+        playerRef.get().release()
+      }
+    }
+  }
+
   private fun grantNotificationPermission(
     instrumentation: Instrumentation,
     packageName: String,
@@ -159,6 +260,12 @@ class PlaybackPlatformInstrumentedTest {
         Manifest.permission.POST_NOTIFICATIONS,
       )
     }
+  }
+
+  private fun <T> Instrumentation.runOnMainSyncWithResult(block: () -> T): T {
+    val result = AtomicReference<T>()
+    runOnMainSync { result.set(block()) }
+    return checkNotNull(result.get())
   }
 
   private fun writeSilentWav(context: android.content.Context): File {

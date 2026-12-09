@@ -5,9 +5,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
@@ -55,6 +59,7 @@ import com.doriyamedia.feature.player.PlayerProgressStore
 import com.doriyamedia.feature.player.PlayerScreen
 import com.doriyamedia.feature.player.PlayerFeatureFlags
 import com.doriyamedia.feature.player.PlayerViewModel
+import com.doriyamedia.feature.player.PlaybackIdentity
 import kotlinx.coroutines.launch
 
 internal sealed interface Dest {
@@ -70,6 +75,51 @@ internal sealed interface Dest {
     val itemId: Long?,
   ) : Dest
 }
+
+private val DestSaver: Saver<MutableState<Dest>, Any> =
+  Saver(
+    save = { state ->
+      val dest = state.value
+      when (dest) {
+        Dest.Login -> listOf("login")
+        Dest.Home -> listOf("home")
+        Dest.Libraries -> listOf("libraries")
+        Dest.Settings -> listOf("settings")
+        is Dest.Browse -> listOf("browse", dest.library.id, dest.library.name, dest.library.type)
+        is Dest.Detail -> listOf("detail", dest.itemId)
+        is Dest.Player -> listOf("player", dest.fileId, dest.title, dest.itemId ?: -1L)
+      }
+    },
+    restore = { raw ->
+      val restored =
+        when (val values = raw as? List<*>) {
+          null -> Dest.Login
+          else -> when (values.firstOrNull()) {
+        "login" -> Dest.Login
+        "home" -> Dest.Home
+        "libraries" -> Dest.Libraries
+        "settings" -> Dest.Settings
+        "browse" ->
+          Dest.Browse(
+            Library(
+              id = (values.getOrNull(1) as? Long) ?: 0L,
+              name = (values.getOrNull(2) as? String).orEmpty(),
+              type = (values.getOrNull(3) as? String).orEmpty(),
+            ),
+          )
+        "detail" -> Dest.Detail((values.getOrNull(1) as? Long) ?: 0L)
+        "player" ->
+          Dest.Player(
+            fileId = (values.getOrNull(1) as? Long) ?: 0L,
+            title = (values.getOrNull(2) as? String).orEmpty(),
+            itemId = (values.getOrNull(3) as? Long)?.takeIf { it >= 0 },
+          )
+        else -> Dest.Login
+          }
+        }
+      mutableStateOf(restored)
+    },
+  )
 
 @Composable
 fun DoriyaNavHost(
@@ -88,8 +138,10 @@ fun DoriyaNavHost(
   var sessionView by remember { mutableStateOf(app.session.view()) }
   var upgradeRequired by remember { mutableStateOf<String?>(null) }
   var playerFlags by remember { mutableStateOf(PlayerFeatureFlags()) }
-  var dest by remember { mutableStateOf<Dest>(Dest.Login) }
-  var metaCheck by remember { mutableStateOf(0) }
+  var destState =
+    rememberSaveable(saver = DestSaver) { mutableStateOf<Dest>(Dest.Login) }
+  val dest = destState.value
+  var metaCheck by remember { mutableIntStateOf(0) }
 
   LaunchedEffect(app) {
     app.session.views.collect { view ->
@@ -109,7 +161,7 @@ fun DoriyaNavHost(
               appSettings.lastServerProbeOk = true
               serverError = null
               sessionView = app.session.view()
-              dest = if (sessionView.state == SessionState.AUTHENTICATED) Dest.Home else Dest.Login
+              destState.value = if (sessionView.state == SessionState.AUTHENTICATED) Dest.Home else Dest.Login
             }
             .onFailure { error ->
               serverError = error.message ?: "服务器地址无效。"
@@ -171,7 +223,11 @@ fun DoriyaNavHost(
     if (result.isSuccess) {
       appSettings.lastServerProbeOk = true
       sessionView = app.session.view()
-      dest = if (sessionView.state == SessionState.AUTHENTICATED) Dest.Home else Dest.Login
+      // Configuration changes restore the saved player destination. Only an
+      // unauthenticated process start is forced back to Login.
+      if (sessionView.state != SessionState.AUTHENTICATED) {
+        destState.value = Dest.Login
+      }
     } else {
       appSettings.lastServerProbeOk = false
       serverError = result.exceptionOrNull()?.message
@@ -181,9 +237,15 @@ fun DoriyaNavHost(
 
   LaunchedEffect(sessionView.state) {
     when (sessionView.state) {
-      SessionState.AUTHENTICATED -> if (dest == Dest.Login) dest = Dest.Home
-      SessionState.SIGNED_OUT -> if (dest != Dest.Login) dest = Dest.Login
-      SessionState.BLOCKED -> dest = Dest.Login
+      SessionState.AUTHENTICATED -> if (dest == Dest.Login) destState.value = Dest.Home
+      SessionState.SIGNED_OUT -> {
+        app.playbackOwner.closeAll()
+        if (dest != Dest.Login) destState.value = Dest.Login
+      }
+      SessionState.BLOCKED -> {
+        app.playbackOwner.closeAll()
+        destState.value = Dest.Login
+      }
       else -> Unit
     }
   }
@@ -202,78 +264,79 @@ fun DoriyaNavHost(
         model = authModel,
         serverUrl = activeEndpoint.toString(),
         notice = sessionView.notice?.takeIf { it.askReauth }?.message,
-        onSuccess = { dest = Dest.Home },
-        onCancel = { dest = Dest.Login },
+        onSuccess = { destState.value = Dest.Home },
+        onCancel = { destState.value = Dest.Login },
       )
     }
     Dest.Home -> HomeScreen(
       api = api,
-      onOpenItem = { dest = Dest.Detail(it) },
+      onOpenItem = { destState.value = Dest.Detail(it) },
       onPlay = { fileId, itemId, title ->
         if (playerFlags.nativePlayerEnabled) {
-          dest = Dest.Player(fileId = fileId, title = title, itemId = itemId)
+          destState.value = Dest.Player(fileId = fileId, title = title, itemId = itemId)
         } else {
           openBrowser(activeEndpoint.url("/play/$fileId").toString())
         }
       },
-      onOpenLibrary = { dest = Dest.Browse(it) },
-      onReauth = { dest = Dest.Login },
-      onOpenSettings = { dest = Dest.Settings },
-      onOpenLibraries = { dest = Dest.Libraries },
+      onOpenLibrary = { destState.value = Dest.Browse(it) },
+      onReauth = { destState.value = Dest.Login },
+      onOpenSettings = { destState.value = Dest.Settings },
+      onOpenLibraries = { destState.value = Dest.Libraries },
     )
     Dest.Libraries -> LibrariesScreen(
       api = api,
-      onOpenLibrary = { dest = Dest.Browse(it) },
-      onReauth = { dest = Dest.Login },
-      onBack = { dest = Dest.Home },
+      onOpenLibrary = { destState.value = Dest.Browse(it) },
+      onReauth = { destState.value = Dest.Login },
+      onBack = { destState.value = Dest.Home },
     )
     Dest.Settings -> SettingsScreen(
       api = api,
       serverUrl = activeEndpoint.toString(),
       appVersion = BuildConfig.CLIENT_VERSION,
       onLogout = {
+        app.playbackOwner.closeAll()
         app.session.logout()
-        dest = Dest.Login
+        destState.value = Dest.Login
       },
-      onReauth = { dest = Dest.Login },
+      onReauth = { destState.value = Dest.Login },
       onChangeServer = {
         scope.launch {
           app.changeServer()
           endpoint = null
-          dest = Dest.Home
+          destState.value = Dest.Home
         }
       },
       onExportDiagnostics = {
         DiagnosticsReport.share(context)
       },
-      onBack = { dest = Dest.Home },
+      onBack = { destState.value = Dest.Home },
     )
     is Dest.Browse -> BrowseScreen(
       api = api,
       library = current.library,
-      onOpenItem = { dest = Dest.Detail(it) },
-      onReauth = { dest = Dest.Login },
-      onBack = { dest = Dest.Home },
+      onOpenItem = { destState.value = Dest.Detail(it) },
+      onReauth = { destState.value = Dest.Login },
+      onBack = { destState.value = Dest.Home },
     )
     is Dest.Detail -> DetailScreen(
       api = api,
       itemId = current.itemId,
-      onOpenItem = { dest = Dest.Detail(it) },
+      onOpenItem = { destState.value = Dest.Detail(it) },
       onPlay = { fileId, title, itemId ->
         if (playerFlags.nativePlayerEnabled) {
-          dest = Dest.Player(fileId = fileId, title = title, itemId = itemId)
+          destState.value = Dest.Player(fileId = fileId, title = title, itemId = itemId)
         } else {
           openBrowser(activeEndpoint.url("/play/$fileId").toString())
         }
       },
-      onReauth = { dest = Dest.Login },
-      onBack = { dest = Dest.Home },
+      onReauth = { destState.value = Dest.Login },
+      onBack = { destState.value = Dest.Home },
     )
     is Dest.Player -> {
       if (!playerFlags.nativePlayerEnabled) {
         LaunchedEffect(current.fileId) {
           openBrowser(activeEndpoint.url("/play/${current.fileId}").toString())
-          dest = current.itemId?.let { Dest.Detail(it) } ?: Dest.Home
+          destState.value = current.itemId?.let { Dest.Detail(it) } ?: Dest.Home
         }
         return
       }
@@ -292,26 +355,57 @@ fun DoriyaNavHost(
         }
       }
       val playerModel = remember(current.fileId) {
-        PlayerViewModel(
-          application = app,
-          ticketApi = SessionPlaybackTicketApi(app.session),
-          fileId = current.fileId,
-          title = current.title,
-          deviceId = checkNotNull(app.session.currentDeviceId()) {
+        val deviceId =
+          checkNotNull(app.session.currentDeviceId()) {
             "The authenticated session has no device id."
-          },
-          progressStore = progressStore,
-          admittedTransports = playerFlags.allowedTransports(),
-          playbackSessionHost = app.playbackSessionHost,
-          engineDecision = playerFlags.effectiveEngine(),
-        )
+          }
+        val admitted = playerFlags.allowedTransports()
+        app.playbackOwner
+          .acquire(
+            identity =
+              PlaybackIdentity(
+                fileId = current.fileId,
+                deviceId = deviceId,
+                admittedTransports = admitted,
+              ),
+          ) {
+            PlayerViewModel(
+              application = app,
+              ticketApi = SessionPlaybackTicketApi(app.session),
+              fileId = current.fileId,
+              title = current.title,
+              deviceId = deviceId,
+              progressStore = progressStore,
+              admittedTransports = admitted,
+              playbackSessionHost = app.playbackSessionHost,
+              engineDecision = playerFlags.effectiveEngine(),
+            )
+          }.also { model ->
+          model.setExternalStopHandler {
+            // The service may receive Stop after the player destination has
+            // been left. Release the owner immediately instead of relying on
+            // a Compose disposal that may already have happened.
+            app.playbackOwner.release(model)
+            val activeDest = destState.value
+            if (activeDest is Dest.Player && activeDest.fileId == current.fileId) {
+              destState.value = activeDest.itemId?.let(Dest::Detail) ?: Dest.Home
+            }
+          }
+        }
       }
       PlayerScreen(
         model = playerModel,
         onBack = {
-          dest = current.itemId?.let(Dest::Detail) ?: Dest.Home
+          destState.value = current.itemId?.let(Dest::Detail) ?: Dest.Home
         },
-        onReauth = { dest = Dest.Login },
+        onStop = {
+          app.playbackOwner.release(playerModel)
+          destState.value = current.itemId?.let(Dest::Detail) ?: Dest.Home
+        },
+        onReauth = {
+          app.playbackOwner.release(playerModel)
+          destState.value = Dest.Login
+        },
         onEnterPictureInPicture = onEnterPictureInPicture,
         pictureInPicture = pictureInPicture,
       )

@@ -5,30 +5,39 @@ import android.content.Intent
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.doriyamedia.feature.player.PlaybackSessionHost
+import com.doriyamedia.feature.player.PlaybackSessionOwner
+import com.doriyamedia.feature.player.TaskRemovalAction
+import com.doriyamedia.feature.player.playbackPresenceAction
 
 internal object PlaybackSessionRegistry {
   @Volatile private var active: MediaSession? = null
+  @Volatile private var owner: PlaybackSessionOwner? = null
 
-  fun publish(session: MediaSession) {
+  fun publish(session: MediaSession, owner: PlaybackSessionOwner? = null) {
     active = session
+    this.owner = owner
   }
 
   fun clear(session: MediaSession) {
     if (active === session) {
       active = null
+      owner = null
     }
   }
 
   fun current(): MediaSession? = active
+
+  fun currentOwner(): PlaybackSessionOwner? = owner
 }
 
 internal class AndroidPlaybackSessionHost(
   context: Context,
+  private val owner: () -> PlaybackSessionOwner? = { null },
 ) : PlaybackSessionHost {
   private val appContext = context.applicationContext
 
   override fun attach(session: MediaSession) {
-    PlaybackSessionRegistry.publish(session)
+    PlaybackSessionRegistry.publish(session, owner())
     appContext.startService(
       Intent(appContext, PlaybackService::class.java)
         .setAction(PlaybackService.ACTION_ATTACH),
@@ -72,8 +81,17 @@ class PlaybackService : MediaSessionService() {
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
-    PlaybackSessionRegistry.current()?.player?.pause()
-    stopSelf()
+    val session = PlaybackSessionRegistry.current()
+    when (playbackPresenceAction(session?.player)) {
+      TaskRemovalAction.Pause -> {
+        session?.player?.pause()
+        stopSelf()
+      }
+      TaskRemovalAction.Release -> {
+        PlaybackSessionRegistry.currentOwner()?.releaseCurrentPlayback()
+        stopSelf()
+      }
+    }
     super.onTaskRemoved(rootIntent)
   }
 

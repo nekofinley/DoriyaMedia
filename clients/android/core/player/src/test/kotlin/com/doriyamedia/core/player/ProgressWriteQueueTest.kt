@@ -51,6 +51,31 @@ class ProgressWriteQueueTest {
     assertEquals(listOf(1_000L, 2_000L), written)
   }
 
+  @Test
+  fun closeDrainsSubmittedFinalSampleAndRejectsLaterSubmissions() = runTest {
+    val started = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val written = mutableListOf<Long>()
+    val queue =
+      ProgressWriteQueue(this) { sample ->
+        if (sample.positionMs == 1_000L) {
+          started.complete(Unit)
+          release.await()
+        }
+        written += sample.positionMs
+      }
+
+    queue.submit(sample(1_000))
+    started.await()
+    queue.submit(sample(2_000))
+    queue.close()
+    queue.submit(sample(3_000))
+    release.complete(Unit)
+    advanceUntilIdle()
+
+    assertEquals(listOf(1_000L, 2_000L), written)
+  }
+
   private fun sample(positionMs: Long) =
     ProgressSample(
       fileId = 123,

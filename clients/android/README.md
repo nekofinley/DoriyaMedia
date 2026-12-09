@@ -9,9 +9,13 @@ does not enable HLS, the player reports an explicit `fallback_unavailable`
 error instead of retrying the same transport or falling back to
 `server-proxy`.
 
-Playback runs in an ExoPlayer owned by the player view model, with a
+Playback runs in an ExoPlayer held by a process-level playback owner, with a
 `MediaSessionService` foreground host, media notification controls, audio
-focus, pause on headphone disconnect, and basic Picture-in-Picture. The
+focus, pause on headphone disconnect, and basic Picture-in-Picture. Leaving
+the player screen, rotating the Activity, or returning to the same media does
+not recreate an active player; switching media, explicit stop, logout, server
+change, and non-playing task removal release it after a final progress flush.
+The
 `libmpv_fallback_enabled` switch is plumbed through the player state machine
 but always selects Media3 today; no native libmpv/FFmpeg runtime is bundled.
 Release builds enable R8/resource shrinking, read signing material only from
@@ -106,21 +110,24 @@ credentials and never renders a WebView.
   encrypted session behavior, playback ticket/recovery/header policy, progress
   queues, direct-dash validation/fallback ordering, player feature gates, and
   view models.
-- `:app:lintDebug` and `:app:lintRelease` pass with 0 errors (13/15 warnings,
-  including the expected exported `MediaSessionService` warning and newer
-  dependency suggestions).
+- `:app:lintDebug` and `:app:lintRelease` pass with 0 errors (8/7 warnings,
+  all newer-version suggestions plus the expected exported
+  `MediaSessionService` warning controlled by `MediaControllerPolicy`).
 - `:app:assembleDebug`, `:app:testReleaseUnitTest`, `:app:assembleRelease` and
   `:app:bundleRelease` pass with R8 and resource shrinking enabled. Without a
   configured release key the outputs are unsigned; a temporary local test key
   produced signed APK/AAB and verified them with `apksigner`/`jarsigner`.
 - Earlier A1 emulator run (API 37 x86_64 ATD): 4 instrumented tests passed,
   including real Android Keystore encrypt/decrypt and Custom Tab URL policy.
-- API 37 x86_64 ATD, `:app:connectedDebugAndroidTest`: 10/10 passed, covering
+- API 37 x86_64 ATD, `:app:connectedDebugAndroidTest`: 12/12 passed, covering
   Keystore, Custom Tab URL policy, the media-playback foreground service
   declaration, PiP declaration, a real `MediaSession` controller advertising
   core transport commands, and a foreground media notification posted by
   `MediaSessionService` for active playback, plus local crash-record redaction
-  and diagnostics export.
+  and diagnostics export. A service-stop ownership test verifies that stopping
+  the foreground service does not release the active player, and a real
+  `MediaController.stop()` test verifies that an explicit Stop reaches the
+  playback-owner release path.
 - API 37 x86_64 ATD, R8 release smoke: installed signed versionCode 1, upgraded
   to versionCode 2, rejected the versionCode 1 downgrade with
   `INSTALL_FAILED_VERSION_DOWNGRADE`, and launched the minified release app

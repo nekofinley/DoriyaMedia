@@ -2,6 +2,7 @@ package com.doriyamedia.app
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 /**
  * Non-secret preferences only: the server base URL and whether the user has
@@ -14,15 +15,15 @@ class AppSettings(context: Context) {
   var serverBaseUrl: String?
     get() = prefs.getString(KEY_SERVER, null)
     set(value) {
-      prefs.edit().apply {
+      prefs.edit {
         if (value == null) remove(KEY_SERVER) else putString(KEY_SERVER, value)
-      }.apply()
+      }
     }
 
   var lastServerProbeOk: Boolean
     get() = prefs.getBoolean(KEY_PROBE_OK, false)
     set(value) {
-      prefs.edit().putBoolean(KEY_PROBE_OK, value).apply()
+      prefs.edit { putBoolean(KEY_PROBE_OK, value) }
     }
 
   private companion object {

@@ -81,8 +81,12 @@ defining a second IPC contract. It launches mpv with:
 - a random single-instance named pipe restricted to the current user;
 - only the client stdin and NUL output handles inheritable, with mpv reading
   IPC from `fd://0`;
-- `KILL_ON_JOB_CLOSE` Job Object membership;
+- a Job Object with `KILL_ON_JOB_CLOSE` and `ACTIVE_PROCESS=1`, so mpv cannot
+  spawn helper children and is killed when the parent closes the Job handle;
 - current-user SID and token-session verification;
+- an opt-in AppContainer profile (`DoriyaMedia.MpvPlayer.PublicInternet.v1`)
+  with exactly `WinCapabilityInternetClientSid` and no
+  `WinCapabilityPrivateNetworkClientServerSid`;
 - startup, request, media-open, graceful-exit, and forced-exit deadlines.
 
 The media URL, headers, ticket, token, and pipe path never appear in the mpv
@@ -146,11 +150,63 @@ load: mpv rejected `http://127.0.0.1/...` even though the Rust URL validator
 allowed it. The request is still gated by the explicit debug policy and a
 loopback host, so a release build never gets `http`.
 
-This is not process-level egress fail-closed. The W0 CONNECT relay is not
-part of the product transport. Because Lavf requires `tcp` for normal HTTPS,
-nested `tcp://` resources can still bypass an HTTP proxy/CONNECT boundary.
-Production acceptance still needs WFP, AppContainer, a process firewall, or
-equivalent network enforcement.
+The default production policy is `job-restricted`: it enforces process
+identity, the restricted handle list, and the single-process Job boundary,
+but it is **not** a network sandbox. The W0 CONNECT relay is not part of the
+product transport. Because Lavf requires `tcp` for normal HTTPS, nested
+`tcp://` resources can still bypass the application-level protocol
+whitelist and reach local/private endpoints. Do not describe the default
+sidecar as egress fail-closed.
+
+`SandboxPolicy::AppContainerInternetOnly` is implemented and exercised by an
+opt-in real-mpv test. It creates or derives the named AppContainer profile and
+passes `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`. The token is checked
+after `CreateProcessW`: it must be an AppContainer, contain exactly the
+InternetClient capability, and not contain PrivateNetworkClientServer. Named
+pipe IPC grants the current user plus the AppContainer SID, keeps
+`PIPE_REJECT_REMOTE_CLIENTS`, and verifies the resulting DACL. AppContainer is
+only selected for strict (non-loopback) media and only when
+`DORIYA_MPV_FORCE_APPCONTAINER=1` is set.
+
+Measured on this machine (mpv `v0.41.0-244-gaf9c81fa1`, Windows 11 x64,
+Medium-integrity test process):
+
+| Mode | `fd://0` JSON IPC | `--wid` child | loopback TCP |
+| --- | --- | --- | --- |
+| `job-restricted` | pass | `class=mpv`, `WS_CHILD`, visible, 304x141 | reaches fixture |
+| AppContainer InternetClient only | pass | no `WS_CHILD` appears in the unmodified host window; an earlier observation also saw only a hidden `mpv-smtc` top-level helper | kernel-denied; uncontained control run reaches the same listener |
+
+The AppContainer `--wid` result is a measured compatibility limitation, not a
+pass. The product window embeds mpv through `--wid`, so this prevents making
+AppContainer the production playback default. The test does **not** claim an
+exact UIPI or kernel mechanism: mpv did not surface a window-creation error,
+and an attempted parent-HWND DACL grant in the test returned Win32 `6`
+(`ERROR_INVALID_HANDLE`), so the desktop-window access prerequisite was not
+proven either. Treat the result as "AppContainer plus this host window was not
+usable on the measured build", not "Windows hard-blocks AppContainer `--wid`".
+A future implementation should establish and verify the host-window security
+boundary first, then rerun the opt-in test and update this matrix before the
+policy changes.
+
+Loopback media (`MediaPolicy::allow_loopback_http()`) deliberately suppresses
+AppContainer, because InternetClient alone does not grant loopback access.
+This keeps debug fixture tests working while making the exception explicit
+and media-tier scoped; release builds never receive the loopback policy.
+
+Operational switches:
+
+- `DORIYA_MPV_FORCE_APPCONTAINER=1` requests AppContainer for strict media.
+  This is an evaluation/compatibility switch, not the production default.
+- `DORIYA_MPV_DISABLE_SANDBOX=1` removes AppContainer and the ActiveProcess
+  limit and Job membership for rollback; diagnostics report `disabled-by-env`.
+  It does not remove the restricted handle list, identity checks, or the
+  bounded explicit shutdown cleanup.
+
+The diagnostics export adds `mpv.isolation` (the mode used by the last
+successful spawn in this process, or the configured policy before the first
+spawn) and `mpv.sandbox_rollback` (whether the rollback variable is active).
+Neither field contains the executable path, environment value, URL, or pipe
+name.
 
 ## 4. Native video surface
 
@@ -192,8 +248,8 @@ is not inside Vue's stacking context.
 
 Current machine results:
 
-- `cargo test --workspace --locked -- --test-threads=1`: 205 passed, 1 ignored
-  (the opt-in real-mpv smoke below)
+- `cargo test --workspace --locked -- --test-threads=1`: 255 passed, 4
+  opt-in real-mpv tests ignored in the normal run
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed
 - `pnpm test` in `webui`: 124 passed
 - `pnpm build` in `webui`: passed
@@ -227,6 +283,30 @@ only the injected `Referer` makes the fixture answer `403` and the load fail,
 and removing `http` from the debug whitelist fails the same way. The earlier
 "`fd://0` setup timed out" observation is not reproducible through the
 product runtime; it came from the ad-hoc smoke, not from this path.
+
+The Job/WID and AppContainer opt-in tests use the same production runtime:
+
+```powershell
+Set-Location clients/windows/src-tauri
+cargo test --locked real_mpv_job_restricted_wid_window -- --ignored --nocapture --test-threads=1
+cargo test --locked real_mpv_appcontainer_ipc_wid_and_loopback_denial --no-run
+$exe = Get-ChildItem target\debug\build\doriyamedia-windows -Recurse -Filter 'doriyamedia_windows_lib-*.exe' |
+  Sort-Object LastWriteTime -Descending |
+  Select-Object -First 1 -ExpandProperty FullName
+icacls $exe /setintegritylevel M
+& $exe real_mpv_appcontainer_ipc_wid_and_loopback_denial --ignored --nocapture --test-threads=1
+```
+
+Results: Job/WID attaches a visible `class=mpv` child
+(`style=0x58000000`, `exstyle=0x4`) and exits with no surviving process. The
+AppContainer test starts mpv, answers `mpv-version` over `fd://0`, verifies
+the AppContainer token, observes no usable `--wid` child without claiming a
+specific UIPI cause, proves the loopback listener is not reached, then proves
+an uncontained control process does reach it before both children exit
+cleanly. An attempted test-side parent-HWND DACL grant is not counted as
+evidence because it failed with Win32 `6`. A Low-integrity test process cannot
+create the AppContainer profile (`0x80070005`); that is a test-environment
+limitation, not a product fallback path.
 
 W3 adds an independent opt-in dual-stream smoke. It sends a synthetic
 video-only MP4 through `loadfile` and a separate audio-only MP4 through
@@ -361,7 +441,11 @@ acceptance.
 - Mixed-DPI and multi-monitor placement are not verified.
 - The sidecar is unsigned and only content-hash pinned in this build. An
   Authenticode signer policy and signed version manifest are still required.
-- Process-level egress is not fail-closed.
+- Process-level egress is not fail-closed by default: production uses
+  `job-restricted`, not AppContainer. AppContainer with an Internet-only token
+  is available behind `DORIYA_MPV_FORCE_APPCONTAINER=1` for strict media, but
+  it has not been proven usable with the product's `--wid` embedding, and the
+  failed HWND-DACL probe means the exact window/UIPI cause is still unknown.
 - In this workspace the product WebView2 profile is healthy only when the
   executable is Medium integrity, which `run-debug.ps1` enforces. A rebuilt
   binary left directly in Low-labelled `target\debug` reproduces the empty

@@ -149,7 +149,7 @@ pnpm test
 
 Current machine results: `cargo fmt --all -- --check` and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` pass; the
-Rust workspace tests pass with **222 passed, 2 opt-in real-mpv tests
+Rust workspace tests pass with **255 passed, 4 opt-in real-mpv tests
 ignored** in the normal run; `pnpm test` passes 4/4 in `clients/windows` and
 124/124 in `webui`; `pnpm tauri build --debug` produces
 `target/debug/doriyamedia-windows.exe`; a controlled launch through
@@ -166,13 +166,22 @@ fail-closed probe. The dual-stream fixture also rejects cross-stream header
 reuse. Spawn plus the first `fd://0` acknowledgement was 2.13–2.21 s against
 the 15 s budget.
 
+The separate Job/WID and AppContainer opt-in tests also pass. AppContainer
+with only InternetClient keeps `fd://0` IPC working and loopback TCP is
+kernel-denied, but no usable `--wid` child appears; the exact UIPI cause was
+not proven, so this is a compatibility limitation rather than a claimed hard
+OS block. See `docs/w2-mpv-runtime-notes.md` §3.4 for the matrix. Production
+remains `job-restricted`, with AppContainer available only for strict media
+behind `DORIYA_MPV_FORCE_APPCONTAINER=1` and rollback via
+`DORIYA_MPV_DISABLE_SANDBOX=1`.
+
 A separate non-committed 30-second probe exercised the same header sequence
 under `--cache=no`: 20 seeks produced 24 video Range requests and 18 audio
 Range requests, all with the stream-local values after reuse; the subtitle
 request had no Referer. This probe used generated files only under
 `.tmp/w3/`, not repository fixtures.
 
-The two opt-in tests are ignored by default because they require an installed
+The four opt-in tests are ignored by default because they require an installed
 mpv and a desktop session for `--wid`. Set `DORIYA_MPV_PATH` to use a
 different absolute executable path; otherwise the test uses
 `C:\Program Files\MPV Player\mpv.exe`.
@@ -193,7 +202,17 @@ different absolute executable path; otherwise the test uses
   runtime effect and must not be treated as a relay implementation.
 - The W0 egress guard is not a process-level network boundary. Lavf must keep
   `tcp` for ordinary HTTPS, so a future full network-isolation claim still
-  needs WFP, AppContainer, a process firewall, or equivalent enforcement.
+  needs WFP, an effective AppContainer/`--wid` path, a process firewall, or
+  equivalent enforcement.
+- The product default is `job-restricted`, not network isolation. AppContainer
+  with only InternetClient was measured (see `docs/w2-mpv-runtime-notes.md`
+  §3.4): `fd://0` IPC and loopback denial work, but `--wid` did not produce a
+  usable child window and the exact UIPI cause was not proven. Direct-dash
+  therefore does not claim AppContainer network isolation in production.
+- Strict media gates AppContainer behind `DORIYA_MPV_FORCE_APPCONTAINER=1`;
+  loopback debug media deliberately uses the Job policy so fixtures remain
+  reachable. `DORIYA_MPV_DISABLE_SANDBOX=1` is the rollback switch and is
+  reported as `disabled-by-env` in diagnostics.
 - The test binary uses a synthetic loopback fixture and a debug-only HTTP
   policy. Release builds do not allow that loopback exception.
 

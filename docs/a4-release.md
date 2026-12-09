@@ -172,12 +172,25 @@ Android/Media3 版本，发布前仍应在目标 OEM 上验证蓝牙、Android A
 - ExoPlayer 使用 `USAGE_MEDIA/AUDIO_CONTENT_TYPE_MOVIE` 并启用音频焦点；
 - `setHandleAudioBecomingNoisy(true)` 在耳机拔出时暂停；
 - `MediaSessionService` + 前台通知提供后台生命周期和通知传输控制；
-- PiP 声明为 16:9，进入 PiP 后只保留视频画面。
+- PiP 声明为 16:9，进入 PiP 后只保留视频画面；
+- `PlayerViewModel` 与 `MediaSession` 由进程级 `SinglePlaybackOwner` 持有，
+  Compose 页面只附着/分离显示面，不因导航离开、后台或 Activity 旋屏重建而
+  释放活跃播放器；返回同一 `fileId` 复用同一个 ExoPlayer 和 MediaSession；
+- 切换媒体、退出登录、更换服务器、播放页“停止”，以及未播放时的
+  `onTaskRemoved` 会释放播放器和 session；释放前先暂停并提交最终进度，已入队
+  的写入继续在 IO scope 排空。播放中的 `onTaskRemoved` 只暂停，保留可恢复的
+  session；系统媒体面板/通知栏的显式 `Stop` 命令也走 owner 释放路径，
+  不再只做暂停；
+- Activity 目的页通过 `rememberSaveable` 恢复，旋屏不会强制回到 Home。
+
+Service 被单独 `stopService`（例如 Activity 重建/前台宿主退出）不会反向释放
+仍由 Activity owner 持有的播放器；只有播放 owner 的显式 release、切换、登出、
+服务器变更或非播放态任务移除才释放。
 
 API 37 ATD 上已验证：前台媒体通知实际发布、MediaSession controller 暴露
-play/pause/媒体项命令、PiP Manifest 能力存在。仪器测试尚未真正发送控制命令；
-真机上的 15 分钟后台、锁屏、来电、耳机拔出、真实 PiP 窗口输入和通知按钮
-尚未执行。
+play/pause/媒体项命令、PiP Manifest 能力存在；受信 `MediaController` 实际发送
+`stop()` 会进入 owner 释放路径。真机上的 15 分钟后台、锁屏、来电、耳机拔出、
+真实 PiP 窗口输入和通知栏按钮尚未执行。
 
 ## 5. 网络切换恢复
 
@@ -195,6 +208,17 @@ play/pause/媒体项命令、PiP Manifest 能力存在。仪器测试尚未真�
 - 恢复成功会清空上一票据的传输失败、同传输重试和新票据尝试计数；
 - ViewModel 关闭时注销 callback。
 
+明确 HTTP 与解码错误的分流：
+
+- `403`/`410` 允许刷新一次票据并在原位置续播；`416` 立即视为源设置失败，
+  不刷新同一 URL；
+- 播放中的 `onTaskRemoved` 只暂停，保留可恢复的 session；暂停/空闲时才释放；
+- `direct-http`/`direct-dash` 遇到明确解码、容器或格式不支持错误时不刷新
+  同一字节流，也不尝试同字节的 `server-proxy`；若 `server_hls_v1_enabled=true`
+  且票据剩余传输含 `server-hls`，直接回退 `server-hls`；
+- 没有可用 `server-hls` 时零刷新请求，直接给出不可播放/解码失败提示；
+- direct-dash 的 404（含缺失音频流）仍按直连失败处理，只允许 HLS 回退。
+
 单元测试覆盖了网络回调基线门控；真实 Wi-Fi/5G、热点、VPN、飞行模式和
 运营商切换尚未在设备上执行。
 
@@ -204,6 +228,12 @@ A2/A3 已有字幕菜单：`PlayerScreen` 根据票据字幕和 Media3 实时 te
 显示“关闭”和各 VTT 字幕，选择后通过 `PlaybackTrackSelector` 切换。仅
 URL 型 VTT 可侧载；URL-less PGS 和嵌入容器的 PGS 不进入 URL 菜单。
 A2 的 `PlayerSubtitleMappingTest` 和跨源字幕设备测试仍通过；A4 未新增格式。
+
+外挂字幕 404/410/416、解析失败等会触发字幕自动禁用降级，但不会进入致命错误页：
+`PlayerUiState.subtitleNotice` 显示可关闭的固定中文提示
+“外挂字幕加载失败，已自动关闭，不影响视频播放”。提示不携带 URL、Header、
+Cookie 或 token；每次字幕禁用降级都会展示，用户可关闭，重试/恢复错误会清理
+该提示。
 
 ## 7. 设备/网络矩阵
 
@@ -218,6 +248,28 @@ A2 的 `PlayerSubtitleMappingTest` 和跨源字幕设备测试仍通过；A4 未
 | 30 分钟 direct/HLS、20 次真实 seek、100 ms 音画差 | 未执行（A3 仅合成 loopback） |
 | 15 分钟后台、锁屏、来电、耳机拔出 | 未执行 |
 | 真实 Bilibili direct-dash 双流 | 未执行 |
+
+本机 lint 与构建结果（2026-12-08）：
+
+| 检查 | 结果 |
+| --- | --- |
+| `:app:lintDebug` | 0 errors，8 warnings |
+| `:app:lintRelease` | 0 errors，7 warnings |
+| `testDebugUnitTest` + `:app:testReleaseUnitTest` | 全部通过 |
+| `:app:assembleDebug` | 通过 |
+| API 37 ATD `:app:connectedDebugAndroidTest` | 12/12 通过 |
+| API 37 ATD `:core:player:connectedDebugAndroidTest` | 10/10 通过 |
+
+本机 JVM 单测明细：debug 142/142（app 5、core:player 59、
+feature:player 27、core:network 24、core:security 15、feature:library 12），
+release 5/5（app 5）。仪器测试明细：app 12/12，其中包含真实
+`MediaController.stop()` 释放路径；core/player 10/10。
+
+此前文档记录的 baseline 为 debug 13 / release 15 warnings；上述是本轮实测
+最终值。剩余 debug/release warnings 全部是“有更新版本可用”提示，加上
+`MediaSessionService` 的预期 `ExportedService` 提示（安全边界由
+`MediaControllerPolicy` 控制），没有代码、废弃 API 或资源告警。依赖升级
+不在本轮范围，避免未审计的 SDK/运行时变更。
 
 ## 8. Play Integrity 与证书固定评估
 
@@ -258,4 +310,8 @@ A2 的 `PlayerSubtitleMappingTest` 和跨源字幕设备测试仍通过；A4 未
   目标设备上回归。
 - 网络切换恢复只覆盖播放器错误后的主动恢复；播放中瞬时抖动仍由 Media3
   自身重试，尚未做网络质量/超时指标。
+- 后台播放 ownership 只在本机 JVM 单测与 API 37 模拟器仪器测试中验证；
+  真机 OEM 的后台限制、锁屏 15 分钟、通知按钮与任务划除行为尚未执行。
+- 真机解码器差异尚未覆盖；本轮只用单元测试验证解码错误回退决策，
+  没有验证特定容器/编码在目标 OEM 上的实际可播性。
 - release APK 体积、R8 mapping 体积和首次启动耗时需要在真机基线测量。

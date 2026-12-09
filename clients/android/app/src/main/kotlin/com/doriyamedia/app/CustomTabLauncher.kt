@@ -3,8 +3,8 @@ package com.doriyamedia.app
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.net.toUri
 
 /**
  * Opens the device-authorization page in a Chrome Custom Tab. Only http/https
@@ -14,7 +14,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 object CustomTabLauncher {
   fun open(context: Context, rawUrl: String) {
     if (!isAllowed(rawUrl)) return
-    val uri = Uri.parse(rawUrl)
+    val uri = rawUrl.toUri()
     try {
       CustomTabsIntent.Builder()
         .setShowTitle(true)
@@ -30,7 +30,7 @@ object CustomTabLauncher {
   }
 
   fun isAllowed(rawUrl: String): Boolean {
-    val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+    val uri = runCatching { rawUrl.toUri() }.getOrNull() ?: return false
     val scheme = uri.scheme?.lowercase() ?: return false
     if (scheme != "https" && scheme != "http") return false
     if (uri.host.isNullOrEmpty()) return false

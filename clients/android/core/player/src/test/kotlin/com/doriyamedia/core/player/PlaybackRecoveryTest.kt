@@ -189,8 +189,52 @@ class PlaybackRecoveryTest {
   }
 
   @Test
-  fun decodeFailureOnDirectHttpDoesNotRefreshTheTicket() = runTest {
-    val refresher = FakeRefresher(transport())
+  fun serverProxy403Or410StillRefreshesTheSameTransport() = runTest {
+    val forbidden =
+      FakeRefresher(
+        transport(PlaybackTransportKind.SERVER_PROXY, url = "https://media.example/fresh.mp4"),
+      )
+    val forbiddenRetry =
+      PlaybackRecovery(forbidden).onHttpFailure(
+        httpFailure(403),
+        1_100,
+        transport(PlaybackTransportKind.SERVER_PROXY),
+      ) as PlaybackRecoveryResult.Retrying
+    assertEquals(false, forbiddenRetry.usedFallback)
+    assertEquals(1_100, forbiddenRetry.positionMs)
+
+    val gone =
+      FakeRefresher(
+        transport(PlaybackTransportKind.SERVER_PROXY, url = "https://media.example/fresh.mp4"),
+      )
+    val goneRetry =
+      PlaybackRecovery(gone).onHttpFailure(
+        httpFailure(410),
+        1_200,
+        transport(PlaybackTransportKind.SERVER_PROXY),
+      ) as PlaybackRecoveryResult.Retrying
+    assertEquals(false, goneRetry.usedFallback)
+    assertEquals(1_200, goneRetry.positionMs)
+  }
+
+  @Test
+  fun directHttpTransportErrorStillTriesServerProxyBeforeHls() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_PROXY))
+    val result =
+      PlaybackRecovery(refresher).onPlaybackError(
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        2_000,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+      )
+
+    val retry = result as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_PROXY, retry.transport.kind)
+    assertEquals(1, refresher.calls)
+  }
+
+  @Test
+  fun decodeFailureOnDirectHttpUsesServerHlsButDoesNotRefreshTheTicket() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
     val result =
       PlaybackRecovery(refresher).onPlaybackError(
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
@@ -198,11 +242,205 @@ class PlaybackRecoveryTest {
         transport(PlaybackTransportKind.DIRECT_HTTP),
       )
 
+    val retry = result as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, retry.transport.kind)
+    assertEquals(1, refresher.calls)
+    assertEquals(1_000, retry.positionMs)
+    assertTrue(retry.usedFallback)
+  }
+
+  @Test
+  fun decodeFailureOnDirectHttpNeverFallsBackToServerProxy() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_PROXY))
+    val result =
+      PlaybackRecovery(refresher).onDecodeFailure(
+        12_000,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+        remainingTransports = listOf(PlaybackTransportKind.SERVER_PROXY),
+      )
+
     assertEquals(
-      PlaybackFailureCode.RECOVERY_EXHAUSTED,
+      PlaybackFailureCode.FALLBACK_UNAVAILABLE,
       (result as PlaybackRecoveryResult.Failed).code,
     )
     assertEquals(0, refresher.calls)
+  }
+
+  @Test
+  fun decodeFailureOnDirectDashWithoutServerHlsInRemainingMakesNoRequest() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val result =
+      PlaybackRecovery(refresher).onPlaybackError(
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        4_000,
+        dashTransport(),
+        remainingTransports = listOf(PlaybackTransportKind.SERVER_PROXY),
+      )
+
+    assertEquals(
+      PlaybackFailureCode.FALLBACK_UNAVAILABLE,
+      (result as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, refresher.calls)
+  }
+
+  @Test
+  fun directDash403And410RefreshToServerHlsBut416IsTerminal() = runTest {
+    val forbidden = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val retry =
+      PlaybackRecovery(forbidden).onHttpStatusFailure(
+        403,
+        2_000,
+        dashTransport(),
+      ) as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, retry.transport.kind)
+    assertEquals(1, forbidden.calls)
+
+    val gone = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val goneRetry =
+      PlaybackRecovery(gone).onHttpStatusFailure(
+        410,
+        2_500,
+        dashTransport(),
+      ) as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, goneRetry.transport.kind)
+    assertEquals(1, gone.calls)
+
+    val range = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val rangeFailure =
+      PlaybackRecovery(range).onHttpStatusFailure(
+        416,
+        3_000,
+        dashTransport(),
+      )
+    assertEquals(
+      PlaybackFailureCode.SOURCE_SETUP_FAILED,
+      (rangeFailure as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, range.calls)
+  }
+
+  @Test
+  fun decodeFailureOnDirectTransportsSkipsServerProxyAndUsesOnlyServerHls() = runTest {
+    val proxyThenHls =
+      FakeRefresher(transport(PlaybackTransportKind.SERVER_PROXY))
+    val skipped =
+      PlaybackRecovery(proxyThenHls).onDecodeFailure(500, dashTransport())
+    assertEquals(
+      PlaybackFailureCode.RECOVERY_EXHAUSTED,
+      (skipped as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(1, proxyThenHls.calls)
+
+    val hls = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val fallback =
+      PlaybackRecovery(hls).onDecodeFailure(1_500, dashTransport())
+    val retry = fallback as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, retry.transport.kind)
+    assertEquals(1_500, retry.positionMs)
+    assertTrue(retry.usedFallback)
+  }
+
+  @Test
+  fun decodeFailureOnDirectHttpWithoutEnabledServerHlsMakesNoRequest() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val result =
+      PlaybackRecovery(refresher, serverHlsEnabled = false).onDecodeFailure(
+        0,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+      )
+
+    assertEquals(
+      PlaybackFailureCode.FALLBACK_UNAVAILABLE,
+      (result as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, refresher.calls)
+  }
+
+  @Test
+  fun decodeFailureOnDirectHttpUsesOnlyHlsFromTicketRemainingAndSkipsProxy() = runTest {
+    val hls = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val fallback =
+      PlaybackRecovery(hls).onDecodeFailure(
+        0,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+        remainingTransports =
+          listOf(
+            PlaybackTransportKind.SERVER_PROXY,
+            PlaybackTransportKind.SERVER_HLS,
+          ),
+      )
+    assertEquals(
+      PlaybackTransportKind.SERVER_HLS,
+      (fallback as PlaybackRecoveryResult.Retrying).transport.kind,
+    )
+    assertEquals(1, hls.calls)
+  }
+
+  @Test
+  fun decodeFailureOnDirectDashWithoutEnabledServerHlsMakesNoRequest() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val result =
+      PlaybackRecovery(refresher, serverHlsEnabled = false).onDecodeFailure(
+        0,
+        dashTransport(),
+      )
+
+    assertEquals(
+      PlaybackFailureCode.FALLBACK_UNAVAILABLE,
+      (result as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, refresher.calls)
+  }
+
+  @Test
+  fun http403And410StillRefreshBut416IsTerminalAndDoesNotRefresh() = runTest {
+    val forbidden = FakeRefresher(transport(PlaybackTransportKind.DIRECT_HTTP))
+    assertTrue(
+      PlaybackRecovery(forbidden).onHttpStatusFailure(
+        403,
+        10,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+      ) is PlaybackRecoveryResult.Retrying,
+    )
+    assertEquals(1, forbidden.calls)
+
+    val gone = FakeRefresher(transport(PlaybackTransportKind.DIRECT_HTTP))
+    assertTrue(
+      PlaybackRecovery(gone).onHttpStatusFailure(
+        410,
+        10,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+      ) is PlaybackRecoveryResult.Retrying,
+    )
+    assertEquals(1, gone.calls)
+
+    val range = FakeRefresher(transport(PlaybackTransportKind.DIRECT_HTTP))
+    val rangeFailure =
+      PlaybackRecovery(range).onHttpStatusFailure(
+        416,
+        10,
+        transport(PlaybackTransportKind.DIRECT_HTTP),
+      )
+    assertEquals(
+      PlaybackFailureCode.SOURCE_SETUP_FAILED,
+      (rangeFailure as PlaybackRecoveryResult.Failed).code,
+    )
+    assertEquals(0, range.calls)
+  }
+
+  @Test
+  fun missingAudioOnDashIsTreatedAsDecodeFallbackWithoutServerProxy() = runTest {
+    val refresher = FakeRefresher(transport(PlaybackTransportKind.SERVER_HLS))
+    val result =
+      PlaybackRecovery(refresher).onHttpFailure(
+        httpFailure(404),
+        7_000,
+        dashTransport(),
+      )
+    val retry = result as PlaybackRecoveryResult.Retrying
+    assertEquals(PlaybackTransportKind.SERVER_HLS, retry.transport.kind)
+    assertEquals(7_000, retry.positionMs)
   }
 
   @Test
